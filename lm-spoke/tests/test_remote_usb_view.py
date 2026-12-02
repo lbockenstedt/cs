@@ -20,3 +20,16 @@ def test_remote_usb_rollback_errors_render_the_structured_status():
     assert "function csRemoteUsbErrorMessage(detail, fallback)" in _VIEW
     assert "detail.compensation || {}" in _VIEW
     assert "csRemoteUsbErrorMessage(data && data.detail, fallback)" in _VIEW
+
+
+def test_remote_usb_missing_delivery_status_is_not_reported_as_success():
+    """Require both known host outcomes before showing an acknowledged toast."""
+    assert "delivery.length !== 2" in _VIEW
+    assert "knownDeliveryStatuses.has(item.status)" in _VIEW
+    assert "delivery status is incomplete; verify both hosts." in _VIEW
+
+
+def test_remote_usb_missing_runtime_status_is_not_reported_as_waiting():
+    """Distinguish unavailable or unreported agents from a waiting state."""
+    assert "remote.runtime_status || 'not reported'" in _VIEW
+    assert ": 'unavailable'" in _VIEW
