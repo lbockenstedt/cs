@@ -108,6 +108,7 @@ connect_wifi() {
 # connect_wifi_fail — wrong-PSK attempt for the ssidpw_fail sim.
 # Use a uniquely named profile so cleanup cannot delete another connection.
 # PSK-only here — 1X wrong-password uses connect_1x_fail (connect_1x.sh).
+# Windows parity is a separate follow-up (cs#297).
 connect_wifi_fail() {
   local target_ssid attempt_id profile_name profile_uuid status connect_status
   local disable_status=0 enable_status=0
