@@ -132,15 +132,30 @@ _wait_radio_ready() {
 # whether to connect. $1 = SSID, $2 = cap sec. A rescan
 # is kicked up front and again every 3 seconds so a passive/quiet channel
 # doesn't strand us on the stale empty cache left by a radio cycle.
+# Return codes: 0 = SSID seen, 1 = normal timeout (every listing succeeded and
+# lacked the SSID), 2 = timeout after at least one nmcli list error (scan failed,
+# not a valid miss). A list error never ends the wait early; callers that only
+# need best-effort scanning can keep using `|| true`.
 _wait_ssid_seen() {
-  local ssid="$1" cap="${2:-20}" i
+  local ssid="$1" cap="${2:-20}" i scan_list list_status list_failed=0
   [[ -z "$ssid" ]] && return 1
   echo "  [scan] waiting up to ${cap}s for SSID '${ssid}' to appear (reconnect-fails=${_reconnect_fails:-0})..." | tee -a ${LOG_FILE}
   nmcli device wifi rescan >/dev/null 2>&1 || true
   for ((i=0; i<cap; i++)); do
-    if nmcli -t --escape no -f SSID device wifi list 2>/dev/null | grep -Fxq -- "$ssid"; then
-      echo "  [scan] SSID '${ssid}' seen after ${i}s" | tee -a ${LOG_FILE}
-      return 0
+    # Capture the list and its exit status separately, so a failed nmcli is
+    # never mistaken for a valid list that simply lacks the SSID.
+    if scan_list=$(nmcli -t --escape no -f SSID device wifi list 2>/dev/null); then
+      if grep -Fxq -- "$ssid" <<<"$scan_list"; then
+        echo "  [scan] SSID '${ssid}' seen after ${i}s" | tee -a ${LOG_FILE}
+        return 0
+      fi
+    else
+      # A list error is remembered but does not stop the wait: keep polling and
+      # rescanning like every other caller, so a transient error still lets a
+      # later valid list see the SSID.
+      list_status=$?
+      list_failed=1
+      echo "  [scan] nmcli wifi list failed (exit status ${list_status}); retrying" | tee -a ${LOG_FILE}
     fi
     if (( i > 0 && i % 3 == 0 )); then
       nmcli device wifi rescan >/dev/null 2>&1 || true
@@ -148,6 +163,11 @@ _wait_ssid_seen() {
     sleep 1
   done
   echo "  [scan] SSID '${ssid}' NOT seen after ${cap}s" | tee -a ${LOG_FILE}
+  # Timeout after any list error is 2 (scan failed, not a valid miss); only a
+  # run where every listing succeeded and lacked the SSID is 1.
+  if (( list_failed )); then
+    return 2
+  fi
   return 1
 }
 
