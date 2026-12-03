@@ -105,24 +105,48 @@ connect_wifi() {
   return 1
 }
 
-# connect_wifi_fail — fast wrong-PSK loop for the ssidpw_fail sim.
-#   $1 = cap — nmcli -w backstop in seconds (default 5).
-# The normal connect_wifi cycles the radio + scan-waits, capping the wrong-
-# password loop at ~4 attempts/min. To trigger the "WPA Passphrase is Incorrect"
-# insight at least 10x/min we need <=6s/attempt. The AP records the failed WPA
-# 4-way handshake within ~1-2s of the association request, so a SHORT nmcli cap
-# still registers the event. We drop the scan-wait, delete saved profiles first
-# (each attempt is then a distinct AP event), and cap nmcli at $1 sec.
+# connect_wifi_fail — wrong-PSK attempt for the ssidpw_fail sim.
+# Use a uniquely named profile so cleanup cannot delete another connection.
 # PSK-only here — 1X wrong-password uses connect_1x_fail (connect_1x.sh).
 connect_wifi_fail() {
-  local cap="${1:-5}"
-  delete_matching_connections
-  local target_ssid
+  local target_ssid attempt_id profile_name profile_uuid status connect_status
   target_ssid=$(_target_ssid) || return 1
-  # Same background-nmcli + wait-on-PID trick as connect_wifi: return the instant
-  # the AP rejects the bad PSK (deauth — the real "WPA Passphrase Incorrect"
-  # event) instead of blocking for the whole cap. $cap is only a silent-AP
-  # backstop.
-  nmcli -w "$cap" device wifi connect "$target_ssid" password "$ssidpw" >/dev/null 2>&1 &
-  _connect_outcome "$cap" $! || true
+  if ! attempt_id=$(cat /proc/sys/kernel/random/uuid); then
+    echo "  [ssidpw_fail] cannot generate a profile identifier" | tee -a "${LOG_FILE}"
+    return 1
+  fi
+  profile_name="lm-ssidpw-fail-${attempt_id}"
+  # Feed the password on stdin, not in the process arguments.
+  printf '%s\n' "$ssidpw" | nmcli --ask device wifi connect "$target_ssid" name "$profile_name" >/dev/null 2>&1 &
+  if wait "$!"; then
+    connect_status=0
+  else
+    connect_status=$?
+  fi
+  # A failed attempt may not have created a profile; never delete by SSID.
+  if profile_uuid=$(nmcli -g connection.uuid connection show id "$profile_name" 2>/dev/null); then
+    if [[ -z "$profile_uuid" ]] || ! nmcli connection delete uuid "$profile_uuid" >/dev/null 2>&1; then
+      echo "  [ssidpw_fail] failed to delete attempt profile" | tee -a "${LOG_FILE}"
+      return 1
+    fi
+  else
+    status=$?
+    if [[ "$status" -ne 10 ]]; then
+      echo "  [ssidpw_fail] failed to inspect attempt profile (nmcli status $status)" | tee -a "${LOG_FILE}"
+      return 1
+    fi
+  fi
+  # nmcli --ask can exit 1 on EOF when NetworkManager asks for another key.
+  if [[ "$connect_status" -eq 1 && -n "$profile_uuid" ]]; then
+    echo "  [ssidpw_fail] nmcli exited 1 after creating the attempt profile; continuing" | tee -a "${LOG_FILE}"
+    return 0
+  fi
+  if [[ "$connect_status" -eq 10 ]]; then
+    echo "  [ssidpw_fail] target network not found; retrying" | tee -a "${LOG_FILE}"
+    return 0
+  fi
+  if [[ "$connect_status" -ne 3 && "$connect_status" -ne 4 ]]; then
+    echo "  [ssidpw_fail] unexpected connection result (status $connect_status)" | tee -a "${LOG_FILE}"
+    return 1
+  fi
 }

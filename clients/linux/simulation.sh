@@ -862,14 +862,14 @@ if [ "$kill_switch" != "on" ]; then
       ssidpw="${real_ssidpw}_fail"
       [[ -n "$real_dot1x" ]] && dot1x_password="${real_dot1x}_fail"
       echo Iteration $i of 100 | tee -a ${LOG_FILE}
-      # Fast wrong-password attempt (>=10 failures/min): the PSK and 1X fail
-      # functions are separate — pick by SSID auth type. Each drops the 15s settle and
-      # caps nmcli at 5s; the AP/RADIUS records the failed handshake/auth within
-      # ~1-2s, so a short cap still registers every attempt as a distinct event.
+      # Use the separate PSK and 1X failure paths for the SSID auth type.
       if [[ "$(_ssid_auth)" == "1x" ]]; then
         connect_1x_fail 5
       else
-        connect_wifi_fail 5
+        if ! connect_wifi_fail; then
+          echo "SSID Incorrect Password stopped: attempt or cleanup failed" | tee -a "${LOG_FILE}"
+          break
+        fi
       fi
      done
      fi
