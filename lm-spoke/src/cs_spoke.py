@@ -763,6 +763,8 @@ class CSSpoke(AgentCommandsMixin, SimCommandsMixin, ConfigCommandsMixin,
                 "last_seen": info.get("last_seen", 0),
                 "version":   info.get("version", "unknown"),
                 "status":    "connected",
+                "remote_usb": info.get("remote_usb")
+                if isinstance(info.get("remote_usb"), dict) else {},
             })
         # Pending agents.
         pending = [
