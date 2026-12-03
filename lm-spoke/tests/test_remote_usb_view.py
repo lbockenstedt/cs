@@ -35,3 +35,13 @@ def test_remote_usb_missing_runtime_status_is_not_reported_as_waiting():
     """Distinguish unavailable or unreported agents from a waiting state."""
     assert "remote.runtime_status || 'not reported'" in _VIEW
     assert ": 'unavailable'" in _VIEW
+
+
+def test_remote_usb_runtime_messages_have_diagnostic_rows():
+    """Source contains labeled diagnostic rows from runtime_message fields."""
+    assert "runtime_message" in _VIEW
+    assert "Exporter:" in _VIEW
+    assert "Importer:" in _VIEW
+    assert "mt-1 text-slate-600" in _VIEW
+    assert "csEscape(exporterMsg)" in _VIEW
+    assert "csEscape(importerMsg)" in _VIEW
