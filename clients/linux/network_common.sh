@@ -128,8 +128,8 @@ _wait_radio_ready() {
 # connecting before the SSID is known fails with "No network with SSID found"
 # and the recovery path misreads that as a dead adapter -> thrash. This polls the
 # cache directly and returns 0 the instant the SSID appears (usually <10s, often
-# ~2-5s); returns 1 after $2 sec (default 20) and the caller proceeds anyway
-# (nmcli's own scan+connect is the backstop). $1 = SSID, $2 = cap sec. A rescan
+# ~2-5s); returns 1 after $2 sec (default 20), leaving the caller to decide
+# whether to connect. $1 = SSID, $2 = cap sec. A rescan
 # is kicked up front and again every 3 seconds so a passive/quiet channel
 # doesn't strand us on the stale empty cache left by a radio cycle.
 _wait_ssid_seen() {
@@ -138,7 +138,7 @@ _wait_ssid_seen() {
   echo "  [scan] waiting up to ${cap}s for SSID '${ssid}' to appear (reconnect-fails=${_reconnect_fails:-0})..." | tee -a ${LOG_FILE}
   nmcli device wifi rescan >/dev/null 2>&1 || true
   for ((i=0; i<cap; i++)); do
-    if nmcli -t -f SSID device wifi list 2>/dev/null | grep -Fxq "$ssid"; then
+    if nmcli -t --escape no -f SSID device wifi list 2>/dev/null | grep -Fxq -- "$ssid"; then
       echo "  [scan] SSID '${ssid}' seen after ${i}s" | tee -a ${LOG_FILE}
       return 0
     fi
@@ -147,7 +147,7 @@ _wait_ssid_seen() {
     fi
     sleep 1
   done
-  echo "  [scan] SSID '${ssid}' NOT seen after ${cap}s — connecting blind (nmcli backstop)" | tee -a ${LOG_FILE}
+  echo "  [scan] SSID '${ssid}' NOT seen after ${cap}s" | tee -a ${LOG_FILE}
   return 1
 }
 

@@ -110,7 +110,29 @@ connect_wifi() {
 # PSK-only here — 1X wrong-password uses connect_1x_fail (connect_1x.sh).
 connect_wifi_fail() {
   local target_ssid attempt_id profile_name profile_uuid status connect_status
+  local disable_status=0 enable_status=0
   target_ssid=$(_target_ssid) || return 1
+  if [[ "${_ssidpw_fail_scan_ssid:-}" != "$target_ssid" ]]; then
+    _ssidpw_fail_scan_ssid="$target_ssid"
+    _ssidpw_fail_missing_scans=0
+  fi
+  if ! _wait_ssid_seen "$target_ssid"; then
+    _ssidpw_fail_missing_scans=$(( ${_ssidpw_fail_missing_scans:-0} + 1 ))
+    echo "  [ssidpw_fail] SSID not visible (${_ssidpw_fail_missing_scans}/5); skipping attempt" | tee -a "${LOG_FILE}"
+    if (( _ssidpw_fail_missing_scans < 5 )); then
+      return 0
+    fi
+    echo "  [ssidpw_fail] SSID not visible; cycling Wi-Fi radio before retrying" | tee -a "${LOG_FILE}"
+    nmcli radio wifi off || disable_status=$?
+    nmcli radio wifi on || enable_status=$?
+    if (( disable_status != 0 || enable_status != 0 )); then
+      echo "  [ssidpw_fail] Wi-Fi radio reset failed (off=$disable_status, on=$enable_status)" | tee -a "${LOG_FILE}"
+      return 1
+    fi
+    _ssidpw_fail_missing_scans=0
+    return 0
+  fi
+  _ssidpw_fail_missing_scans=0
   if ! attempt_id=$(cat /proc/sys/kernel/random/uuid); then
     echo "  [ssidpw_fail] cannot generate a profile identifier" | tee -a "${LOG_FILE}"
     return 1

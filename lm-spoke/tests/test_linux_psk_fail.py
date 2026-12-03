@@ -7,16 +7,44 @@ import subprocess
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "clients/linux/connect_psk.sh"
+NETWORK_COMMON = SCRIPT.with_name("network_common.sh")
 
 HARNESS = r'''
+source "$NETWORK_COMMON"
 source "$SCRIPT"
 LOG_FILE="$TEST_DIR/sim.log"
 ssidpw='test-secret!-fail'
-_target_ssid() { printf '%s\n' 'Site SSID'; }
+_target_ssid() { printf '%s\n' "$TEST_SSID"; }
 cat() { printf '%s\n' '12345678-1234-1234-1234-123456789abc'; }
 sudo() { return 1; }
+sleep() { :; }
 nmcli() {
   case "$1" in
+    radio)
+      printf 'radio:%s\n' "$*" >> "$TEST_DIR/actions"
+      read -r count < "$TEST_DIR/scan_count"
+      printf '%s\n' "$count" >> "$TEST_DIR/radio_at"
+      case "$*" in
+        "radio wifi off") return "$DISABLE_STATUS" ;;
+        "radio wifi on") return "$ENABLE_STATUS" ;;
+        *) return 2 ;;
+      esac
+      ;;
+    device)
+      [[ "$*" == "device wifi rescan" ]] || return 2
+      printf 'rescan\n' >> "$TEST_DIR/scans"
+      ;;
+    -t)
+      [[ "$*" == "-t --escape no -f SSID device wifi list" ]] || return 2
+      local count=0
+      [[ ! -f "$TEST_DIR/scan_count" ]] || read -r count < "$TEST_DIR/scan_count"
+      count=$((count + 1))
+      printf '%s\n' "$count" > "$TEST_DIR/scan_count"
+      [[ -z "$OTHER_SSID" ]] || printf '%s\n' "$OTHER_SSID"
+      if (( count >= VISIBLE_AFTER || count == VISIBLE_ONLY_AT )); then
+        printf '%s\n' "$TEST_SSID"
+      fi
+      ;;
     --ask)
       printf 'connect:%s\n' "$*" >> "$TEST_DIR/actions"
       IFS= read -r password
@@ -38,18 +66,22 @@ nmcli() {
     *) return 2 ;;
   esac
 }
+for ((retry=0; retry<RETRIES; retry++)); do connect_wifi_fail || exit $?; done
 connect_wifi_fail
 '''
 
 
 def run_attempt(tmp_path, **settings):
     """Run the real helper with fake NetworkManager commands."""
-    env = dict(os.environ, SCRIPT=str(SCRIPT), TEST_DIR=str(tmp_path),
+    env = dict(os.environ, SCRIPT=str(SCRIPT), NETWORK_COMMON=str(NETWORK_COMMON),
+               TEST_DIR=str(tmp_path), TEST_SSID="Site SSID", OTHER_SSID="",
+               VISIBLE_AFTER="1", VISIBLE_ONLY_AT="0", RETRIES="0",
+               DISABLE_STATUS="0", ENABLE_STATUS="0",
                CREATE_PROFILE="1", CONNECT_STATUS="4", QUERY_STATUS="0",
                DELETE_STATUS="0")
     env.update(settings)
     return subprocess.run(["bash", "-c", HARNESS], env=env, capture_output=True,
-                          text=True, timeout=5)
+                          text=True, timeout=15)
 
 
 @pytest.mark.parametrize("connect_status", ["3", "4"])
@@ -85,6 +117,70 @@ def test_missing_network_is_reported_and_retried(tmp_path):
     result = run_attempt(tmp_path, CONNECT_STATUS="10", CREATE_PROFILE="0")
     assert result.returncode == 0
     assert "target network not found" in (tmp_path / "sim.log").read_text()
+
+
+def test_missing_ssid_skips_connection_and_profile_cleanup(tmp_path):
+    result = run_attempt(tmp_path, VISIBLE_AFTER="99", OTHER_SSID="Site SSID extra")
+    assert result.returncode == 0
+    assert not (tmp_path / "actions").exists()
+    assert not (tmp_path / "password").exists()
+    assert "SSID not visible (1/5); skipping attempt" in (tmp_path / "sim.log").read_text()
+    assert int((tmp_path / "scan_count").read_text()) == 20
+    assert len((tmp_path / "scans").read_text().splitlines()) > 1
+
+
+def test_radio_resets_only_after_five_missing_scans(tmp_path):
+    result = run_attempt(tmp_path, VISIBLE_AFTER="999", RETRIES="4")
+    assert result.returncode == 0
+    assert (tmp_path / "actions").read_text().splitlines() == [
+        "radio:radio wifi off", "radio:radio wifi on"
+    ]
+    assert int((tmp_path / "scan_count").read_text()) == 100
+    assert (tmp_path / "radio_at").read_text().splitlines() == ["100", "100"]
+
+
+def test_ssid_reappears_after_radio_reset(tmp_path):
+    result = run_attempt(tmp_path, VISIBLE_AFTER="101", RETRIES="5")
+    assert result.returncode == 0
+    actions = (tmp_path / "actions").read_text().splitlines()
+    assert actions[:2] == ["radio:radio wifi off", "radio:radio wifi on"]
+    assert actions[2].startswith("connect:")
+    assert actions[-1].startswith("delete:")
+
+
+def test_visible_ssid_resets_consecutive_miss_count(tmp_path):
+    result = run_attempt(tmp_path, VISIBLE_AFTER="999", VISIBLE_ONLY_AT="81", RETRIES="8")
+    assert result.returncode == 0
+    actions = (tmp_path / "actions").read_text().splitlines()
+    assert actions[0].startswith("connect:")
+    assert all(not action.startswith("radio:") for action in actions)
+    assert (tmp_path / "sim.log").read_text().count("SSID not visible (1/5)") == 2
+
+
+@pytest.mark.parametrize("settings", [{"DISABLE_STATUS": "7"}, {"ENABLE_STATUS": "8"}])
+def test_radio_reset_failure_stops_retry_but_still_enables(tmp_path, settings):
+    result = run_attempt(tmp_path, VISIBLE_AFTER="999", RETRIES="4", **settings)
+    assert result.returncode != 0
+    assert (tmp_path / "actions").read_text().splitlines() == [
+        "radio:radio wifi off", "radio:radio wifi on"
+    ]
+    assert "Wi-Fi radio reset failed" in (tmp_path / "sim.log").read_text()
+
+
+def test_waits_until_ssid_is_visible_before_connecting(tmp_path):
+    result = run_attempt(tmp_path, VISIBLE_AFTER="4")
+    assert result.returncode == 0
+    assert int((tmp_path / "scan_count").read_text()) == 4
+    assert (tmp_path / "actions").read_text().startswith("connect:")
+
+
+@pytest.mark.parametrize("ssid", ["Site:SSID", r"Site\SSID", "-test"])
+def test_scan_matches_special_ssid_names(tmp_path, ssid):
+    result = run_attempt(tmp_path, TEST_SSID=ssid)
+    assert result.returncode == 0
+    assert f"connect:--ask device wifi connect {ssid} name " in (
+        tmp_path / "actions"
+    ).read_text()
 
 
 @pytest.mark.parametrize("settings", [
