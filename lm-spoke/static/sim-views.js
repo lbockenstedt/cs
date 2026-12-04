@@ -1353,12 +1353,13 @@ function csProvisionCard(px) {
     return html;
 }
 
-// USB dongle count for a host — the number of physical dongles, NOT the number
-// of distinct VID:PID types. The pxmx agent's cs_usb_telemetry scans
+// USB observation count for a host — the dongle entries this host reports, NOT
+// the number of distinct VID:PID types and NOT a unique physical total (imported
+// devices are counted on the importer as well as on the exporter). The pxmx agent's cs_usb_telemetry scans
 // /sys/bus/usb/devices and emits one entry PER PHYSICAL DEVICE under
 // proxmox.present_usb (certified) and proxmox.unknown_usb (uncertified) — keyed
 // by bus_path, NOT deduped by vidpid — and drops ignored vidpids entirely. So
-// present_usb.length + unknown_usb.length IS the physical dongle count (ignored
+// So present_usb.length + unknown_usb.length is this host's observation count (ignored
 // dongles excluded). proxmox.usb_state is only the ASSIGNED-dongle subset (built
 // from bus_to_vmid), so it undercounts and must not be used for totals. This
 // matches VM Server/USB (csRenderVmServerUsb), which the user confirmed correct.
@@ -1380,8 +1381,25 @@ function csUnknownUsbCount(h) {
     return Array.isArray(px.unknown_usb) ? px.unknown_usb.length : 0;
 }
 
+// Count one host's USB rows by usbip_role: local (native), export and import.
+// A row with no usable role (older agent) counts as origin unreported, never
+// native, so the breakdown does not overstate what is proven.
+function csUsbRoleCounts(entries) {
+    const out = { local: 0, exported: 0, imported: 0, unreported: 0 };
+    (entries || []).forEach(e => {
+        const role = e && e.usbip_role;
+        if (role === 'local') out.local++;
+        else if (role === 'export') out.exported++;
+        else if (role === 'import') out.imported++;
+        else out.unreported++;
+    });
+    return out;
+}
+
 // Dongle availability breakdown for one host — {inUse, avail, qt, excluded,
-// present}. Mirrors the agent's own provision-loop cull (usb_provision.py
+// exported, present}. `exported` is a physical export (usbip_role 'export' or
+// export_intended): it is never available or in use on the exporter, even when
+// a stale usb_state assignment still names its bus. Mirrors the agent's own provision-loop cull (usb_provision.py
 // _usb_provision_pass): a certified PRESENT dongle is eligible only if its bus
 // is not already assigned, not quarantined, and not excluded. Anything else is
 // spare capacity the loop can place a VM on right now.
@@ -1407,19 +1425,24 @@ function csDongleCounts(h) {
     const exBuses = new Set((Array.isArray(px.excluded) ? px.excluded : [])
         .filter(x => x && x.bus_path).map(x => x.bus_path));
     const presentBuses = new Set(present.map(u => (u || {}).bus_path).filter(Boolean));
+    // Exports are owned by the exporter; they are checked before any assignment.
+    const exportBuses = new Set(present
+        .filter(u => u && (u.usbip_role === 'export' || u.export_intended === true))
+        .map(u => u.bus_path).filter(Boolean));
 
     // Every PRESENT dongle lands in exactly ONE bucket, priority
-    // assigned > quarantined > excluded > available, so the four ALWAYS sum to
-    // `present`. Previously inUse was assigned.size — every assignment in
+    // exported > assigned > quarantined > excluded > available, so the five ALWAYS
+    // sum to `present`. Previously inUse was assigned.size — every assignment in
     // usb_state, including buses whose dongle had vanished — while `present`
     // counted only what is on the bus. That produced "USB 13 · IN USE 15",
     // which reads as impossible even though both numbers were individually
     // right. A dongle assigned to a VM but no longer enumerated is a REAL and
     // actionable state (it is awaiting the missing-dongle teardown), so it gets
     // its own count instead of being folded into in-use.
-    let inUse = 0, qt = 0, excluded = 0, avail = 0;
+    let inUse = 0, qt = 0, excluded = 0, avail = 0, exported = 0;
     presentBuses.forEach(b => {
-        if (assigned.has(b)) inUse++;
+        if (exportBuses.has(b)) exported++;
+        else if (assigned.has(b)) inUse++;
         else if (qtBuses.has(b)) qt++;
         else if (exBuses.has(b)) excluded++;
         else avail++;
@@ -1432,7 +1455,7 @@ function csDongleCounts(h) {
     qtBuses.forEach(b => { if (!presentBuses.has(b)) absentQt++; });
     exBuses.forEach(b => { if (!presentBuses.has(b)) absentEx++; });
 
-    return { inUse, avail, qt, excluded, present: presentBuses.size,
+    return { inUse, avail, qt, excluded, exported, present: presentBuses.size,
              absentAssigned, absentQt, absentEx,
              qtTotal: qt + absentQt, excludedTotal: excluded + absentEx };
 }
@@ -1482,11 +1505,11 @@ function csTierTriplet(d) {
 // Shared tooltip for the dongle breakdown so the Overview column and the
 // Details tiles explain the numbers identically.
 function csDongleTitle(d) {
-    // Every present dongle is in exactly one bucket, so the four ALWAYS add up
+    // Every present dongle is in exactly one bucket, so the five ALWAYS add up
     // to `present` — state the arithmetic so the numbers are checkable at a
     // glance rather than looking contradictory.
     return `${d.present} certified dongle(s) present = ${d.inUse} in use + `
-         + `${d.avail} available + ${d.qt} quarantined + ${d.excluded} excluded.`
+         + `${d.avail} available + ${d.qt} quarantined + ${d.excluded} excluded + ${d.exported} exported.`
          + (d.absentAssigned
             ? ` PLUS ${d.absentAssigned} assigned to a VM but NO LONGER on the bus `
               + `(awaiting missing-dongle teardown) — those are not counted above.`
@@ -1499,14 +1522,14 @@ function csDongleTitle(d) {
 // "in-use / available / QT" triplet, colour-coded: available in green when
 // there is spare capacity and amber at 0, QT red when nonzero. Rendered on the
 // Overview fleet table (Dongles column) and reused for the Details tiles.
-// ALWAYS four segments: in-use / available / quarantined / excluded, zeros
+// ALWAYS five segments: in-use / available / quarantined / excluded / exported, zeros
 // included. Optional segments made the column ragged -- one host showing three
 // numbers next to another showing five, so nothing lined up down the column and
 // the figures could not be compared by eye, which is the entire point of a
 // fixed-width mono triplet.
 //
 // absent-assigned (a dongle assigned to a VM but no longer on the bus) does NOT
-// get a fifth segment. It is flagged by colouring the in-use figure red, since
+// get a sixth segment. It is flagged by colouring the in-use figure red, since
 // that is the number it makes untrustworthy, and spelled out in the tooltip.
 function csDongleTriplet(d) {
     const sep = '<span class="text-slate-300">/</span>';
@@ -1519,6 +1542,7 @@ function csDongleTriplet(d) {
          + sep + seg(d.avail, d.avail > 0 ? 'text-[#01A982]' : 'text-amber-600')
          + sep + seg(d.qtTotal, 'text-red-600')
          + sep + seg(d.excludedTotal, 'text-amber-600')
+         + sep + seg(d.exported, 'text-sky-700')
          + `</span>`;
 }
 
@@ -1563,6 +1587,8 @@ function csDongleStats(h) {
          // deliberately NOT folded into "In use" — that is what made USB 13 /
          // IN USE 15 look impossible.
          + (d.absentAssigned ? tile('Assigned, absent', d.absentAssigned, 'text-red-600') : '')
+         // Physical exports: shown only when present, never as available or in use.
+         + (d.exported ? tile('Exported', d.exported, 'text-sky-700') : '')
          + (d.excludedTotal ? tile('Excluded', d.excludedTotal, 'text-amber-600') : '');
 }
 
@@ -9029,7 +9055,7 @@ async function csRenderVmServer() {
       <span><b class="text-sm text-slate-700">${hosts.length}</b> Hosts</span>
       <span><b class="text-sm text-slate-700">${online}</b> Online</span>
       <span><b class="text-sm text-slate-700">${recloneRunning}</b> Recloning</span>
-      <span><b class="text-sm text-slate-700">${usbs}</b> USB</span>
+      <span title="Host observations: includes imported devices, not a unique physical total"><b class="text-sm text-slate-700">${usbs}</b> USB observations</span>
       <span><b class="text-sm text-slate-700">${vms}</b> VMs</span>
       ${staleNotice}
     </div>`;
@@ -9095,7 +9121,7 @@ async function csRenderVmServer() {
     // Class = T1 / T2 / T3 sim-VM counts, sat next to Dongles because the two
     // answer adjacent questions (what hardware is deployed vs what class of
     // client is running on it). Centred span now runs Online…Auto-Prov = 1..8.
-    const _thTitle = { 'Dongles': 'in use / available / quarantined (+ excluded when nonzero)',
+    const _thTitle = { 'Dongles': 'in use / available / quarantined / excluded / exported (present dongles only)',
                        'Class': 'T1 / T2 / T3 simulation VMs (+ unclassified when nonzero)' };
     const ths = ['Host', 'Online', 'VMs', 'USB', 'Dongles', 'Class', 'CPU 1h', 'Mem 1h', 'Auto-Prov']
         .map((c, i) => `<th class="px-4 py-2 ${i >= 1 && i <= 8 ? 'text-center' : 'text-left'} font-medium"${_thTitle[c] ? ` title="${_thTitle[c]}"` : ''}>${c}</th>`).join('');
@@ -10933,13 +10959,13 @@ async function csRenderVmServerUsb() {
         (hpx.usb_state || []).forEach(e => usbState.push(e));
         (hpx.quarantine || []).forEach(q => quarantine.push(q));
     });
-    // Index assigned-dongle state by bus_path (then vidpid) to derive active_vms
-    // and missing status for each certified dongle.
-    const stateByBus = {}, stateByVp = {};
+    // Index assigned-dongle state by exact bus_path only. Never by VID:PID: identical
+    // models on one host would otherwise borrow another dongle's VM or missing state.
+    // Feeds active_vms and missing status for each certified dongle.
+    const stateByBus = {};
     usbState.forEach(e => {
         if (!e || typeof e !== 'object') return;
         if (e.bus_path) stateByBus[e.bus_path] = e;
-        if (e.vidpid) stateByVp[e.vidpid] = e;
     });
     const splitVp = u => {
         if (u.vid != null && u.pid != null) return [String(u.vid), String(u.pid)];
@@ -10948,12 +10974,12 @@ async function csRenderVmServerUsb() {
         return i > 0 ? [vp.slice(0, i), vp.slice(i + 1)] : [vp, ''];
     };
     const activeVms = u => {
-        const e = (u.bus_path && stateByBus[u.bus_path]) || (u.vidpid && stateByVp[u.vidpid]) || {};
+        const e = (u.bus_path && stateByBus[u.bus_path]) || {};
         const v = e.vmid;
         return (v != null && v !== '') ? [String(v)] : [];
     };
     const isMissing = u => {
-        const e = (u.bus_path && stateByBus[u.bus_path]) || (u.vidpid && stateByVp[u.vidpid]) || {};
+        const e = (u.bus_path && stateByBus[u.bus_path]) || {};
         return e.prov_status === 'missing' || e.missing_since != null;
     };
     // Approval-scope badge: the hub tags each certified device with
@@ -10973,7 +10999,13 @@ async function csRenderVmServerUsb() {
     // Fleet-wide total across every host on this cs server (the per-host
     // `total` above is just the selected host). csUsbCount sums present+unknown
     // per host; usb_state is deliberately excluded (assigned-only subset).
+    // NOT a unique physical total: each host's count includes the imported devices
+    // it sees, so one dongle can be counted on both ends until fleet-wide dedup exists.
     const fleetTotal = (hosts || []).reduce((n, hh) => n + csUsbCount(hh), 0);
+    // Origin breakdown of this host's USB rows from usbip_role. Rows without a
+    // usable role are "origin unreported", never assumed native.
+    const roles = csUsbRoleCounts(present.concat(unknown));
+    const rolePill = (n, label) => n ? `<span><b class="text-sm text-slate-700">${n}</b> ${label}</span>` : '';
     // Summary pills kept in alphabetical order by label.
     const summary = `<div class="mb-3 text-xs text-slate-500 flex flex-wrap items-center gap-x-4 gap-y-1">
       <span><b class="text-sm text-slate-700">${present.length}</b> certified</span>
@@ -10981,8 +11013,9 @@ async function csRenderVmServerUsb() {
       ${b ? `<span><b class="text-sm text-slate-700">${b}</b> global+local</span>` : ''}
       ${l ? `<span><b class="text-sm text-slate-700">${l}</b> local</span>` : ''}
       <span><b class="text-sm text-slate-700">${total}</b> on ${scopeHosts.length === 1 ? 'this host' : scopeHosts.length + ' selected hosts'}</span>
-      <span><b class="text-sm text-slate-700">${fleetTotal}</b> total on cs server</span>
+      <span><b class="text-sm text-slate-700">${fleetTotal}</b> host observations (includes imports) on cs server</span>
       <span><b class="text-sm text-slate-700">${unknown.length}</b> uncertified</span>
+      ${rolePill(roles.local, 'local (native)')}${rolePill(roles.exported, 'exported')}${rolePill(roles.imported, 'imported (remote)')}${rolePill(roles.unreported, 'origin unreported')}
     </div>`;
     // Quarantined dongles (dmesg kernel USB errors — the only quarantine path).
     // One red badge per bus: bus-id + reason + live countdown to the 1h
@@ -11306,6 +11339,171 @@ function csRemoteUsbPairs(agents) {
         : csEmpty('No Remote USB pairs configured.', 'Pair a certified USB exporter with a Client-Sim host.');
 }
 
+// Physical USB ownership for the Remote USB view: one row per physical export
+// (or native device) and one row per import. Read-only; built only from the
+// agents[].remote_usb.devices records for the current owners. An import joins
+// its origin ONLY on exact source_agent_id AND source_bus_path, never on VID:PID
+// or IP, so identical dongles on one exporter stay separate rows. Unmatched
+// imports show "Unknown origin"; a host with no devices list shows "Not
+// reported" rather than a healthy zero.
+function csRemoteUsbInventory(agents) {
+    const list = (agents || []).filter(Boolean);
+    // Human host name only; the raw agent id is used for the join and never shown.
+    const hostName = a => (a && (a.name || a.hostname)) || 'Unnamed host';
+    // The devices list, or null when the host reported none (legacy/missing metadata).
+    const devicesOf = a => {
+        const r = (a && a.remote_usb) || {};
+        return Array.isArray(r.devices) ? r.devices.filter(d => d && typeof d === 'object') : null;
+    };
+    // Inventory status exactly as the hub reports it; anything else is "Not reported".
+    const STATUS = new Map([['current', 'Current'], ['unknown', 'Unknown'],
+                            ['stale', 'Stale'], ['error', 'Error']]);
+    const statusOf = a => {
+        const r = (a && a.remote_usb) || {};
+        // No devices list means no verified inventory, whatever the status says.
+        if (!Array.isArray(r.devices)) return 'Not reported';
+        return STATUS.get(r.inventory_status) || 'Not reported';
+    };
+    // Host freshness line: status word, as-of time and the safe error string.
+    const hostState = a => {
+        const r = (a && a.remote_usb) || {};
+        const status = statusOf(a);
+        const checked = typeof r.inventory_checked_at === 'number' && isFinite(r.inventory_checked_at)
+            ? 'checked ' + csLastSeen(r.inventory_checked_at) : 'as of not reported';
+        const error = typeof r.inventory_error === 'string' && r.inventory_error
+            ? ' — ' + r.inventory_error : '';
+        return `${status} · ${checked}${error}`;
+    };
+    // Host cell: human name plus its freshness line (amber unless Current).
+    const hostCell = a => {
+        const state = hostState(a);
+        const cls = state.startsWith('Current') ? 'text-slate-500' : 'text-amber-700';
+        return `<div>${csEscape(hostName(a))}</div><div class="text-xs ${cls}">${csEscape(state)}</div>`;
+    };
+    // VM/client label. A name or VMID is shown as recorded. "Unassigned" needs proof:
+    // an explicit vmid:null on an import whose origin is known. Anything else missing
+    // is "Not reported", because a native device may still back a local VM.
+    const vmLabel = (d, knownOwner) => {
+        if (d && d.vm_name) return String(d.vm_name);
+        if (d && d.vmid != null && d.vmid !== '') return 'VM ' + d.vmid;
+        if (knownOwner && d && d.vmid === null) return 'Unassigned';
+        return 'Not reported';
+    };
+    // A single reported value, or "Not reported" so missing data never reads as zero.
+    const show = v => v != null && v !== '' ? String(v) : 'Not reported';
+    // Join the reported parts; nothing reported reads as "Not reported".
+    const joined = parts => parts.filter(p => p != null && p !== '').join(' · ') || 'Not reported';
+    // A card port/device entry may be a count or a list; show the count.
+    const countOf = v => Array.isArray(v) ? v.length : v;
+    const keyOf = (agentId, bus) => agentId + '\u0000' + bus;  // join key, never rendered
+
+    // Collect origins (export and native records) and imports, indexing imports by exact key.
+    const origins = [];
+    const imports = [];
+    const importsByKey = new Map();
+    for (const agent of list) {
+        for (const dev of devicesOf(agent) || []) {
+            if (dev.role === 'export' || dev.role === 'local') {
+                origins.push({ agent, dev });
+            } else if (dev.role === 'import') {
+                const imp = { agent, dev };
+                imports.push(imp);
+                if (dev.origin_known !== false && dev.source_agent_id && dev.source_bus_path) {
+                    const k = keyOf(dev.source_agent_id, dev.source_bus_path);
+                    importsByKey.set(k, [...(importsByKey.get(k) || []), imp]);
+                }
+            }
+        }
+    }
+
+    // Exact source key of an import, origin key of an origin record, and how many
+    // origin records share each key. Two records sharing a key are ambiguous.
+    const srcKey = d => d.source_agent_id && d.source_bus_path ? keyOf(d.source_agent_id, d.source_bus_path) : null;
+    const originKey = o => o.agent.agent_id && o.dev.bus_path ? keyOf(o.agent.agent_id, o.dev.bus_path) : null;
+    const keyCount = new Map();
+    origins.forEach(o => { const k = originKey(o); if (k !== null) keyCount.set(k, (keyCount.get(k) || 0) + 1); });
+    const ambiguousImport = imp => { const k = srcKey(imp.dev); return k !== null && (keyCount.get(k) || 0) > 1; };
+    // Host device count for the summary: only a current host's list is a count.
+    const devCount = a => devicesOf(a) === null ? 'Not reported'
+        : statusOf(a) === 'Current' ? String(devicesOf(a).length) : 'Not verified';
+
+    // One table row: an origin with one of its imports, an origin with no import,
+    // or an import whose origin is not reported.
+    const rowFor = (o, imp, note) => {
+        const phys = o ? o.dev : null;           // the physical device, when its origin is known
+        const vid = phys || imp.dev;
+        // Import VM ownership needs a proven origin; an export with no import is not imported.
+        const vmCell = imp ? vmLabel(imp.dev, !!o)
+            : (phys && phys.role === 'export' ? 'Not imported' : vmLabel(phys, false));
+        const exporter = o ? hostCell(o.agent)
+            : `<div>Unknown origin</div><div class="text-xs text-amber-700">${ambiguousImport(imp) ? 'source ambiguous: several records share this bus' : 'source not reported'}</div>`;
+        const sourceBus = o ? o.dev.bus_path : imp.dev.source_bus_path;
+        const pci = phys ? joined([
+            phys.pci_address,
+            phys.location ? 'location ' + phys.location : null,
+            phys.port != null && phys.port !== '' ? 'port ' + phys.port : null,
+            phys.card_vidpid ? 'card ' + phys.card_vidpid : null,
+            countOf(phys.card_ports) != null ? countOf(phys.card_ports) + ' ports' : null,
+            countOf(phys.card_devices) != null ? countOf(phys.card_devices) + ' devices' : null,
+        ]) : 'Not reported';
+        const importer = imp
+            ? hostCell(imp.agent)
+              + `<div class="text-xs text-slate-500">local bus ${csEscape(show(imp.dev.bus_path))} · VHCI port ${csEscape(show(imp.dev.vhci_port))}</div>`
+            : `<span class="text-slate-500">${csEscape(note)}</span>`;
+        return `<tr>
+          <td class="px-3 py-2 whitespace-nowrap">${csEscape(vmCell)}</td>
+          <td class="px-3 py-2 whitespace-nowrap">${exporter}</td>
+          <td class="px-3 py-2 font-mono text-xs whitespace-nowrap">${csEscape(show(sourceBus))}</td>
+          <td class="px-3 py-2 text-xs whitespace-nowrap">${csEscape(pci)}</td>
+          <td class="px-3 py-2 whitespace-nowrap">${importer}</td>
+          <td class="px-3 py-2 text-xs whitespace-nowrap">${csEscape(joined([vid.vidpid, vid.product]))}</td>
+        </tr>`;
+    };
+
+    // Each origin claims the imports with its exact key, but only when that key
+    // names exactly one origin record. Ambiguous keys attribute nothing: every
+    // origin and import stays visible, never guessed.
+    const rows = [];
+    const consumed = new Set();
+    for (const o of origins) {
+        const k = originKey(o);
+        const ambiguous = k !== null && keyCount.get(k) > 1;
+        const matches = k !== null && !ambiguous ? (importsByKey.get(k) || []) : [];
+        matches.forEach(imp => consumed.add(imp));
+        if (ambiguous) {
+            rows.push(rowFor(o, null, 'Ambiguous source: several records share this bus'));
+        } else if (!matches.length) {
+            rows.push(rowFor(o, null, o.dev.role === 'local' ? 'Native (not exported)' : 'Not imported'));
+        } else {
+            matches.forEach(imp => rows.push(rowFor(o, imp, '')));
+        }
+    }
+    // Every import not claimed by an origin is shown explicitly as Unknown origin.
+    imports.filter(imp => !consumed.has(imp)).forEach(imp => rows.push(rowFor(null, imp, '')));
+
+    // Host summary, shown even with no rows, so unknown, stale, error and
+    // not-reported hosts never read as a healthy zero.
+    const summary = `<div class="overflow-x-auto mb-3"><table class="w-full text-sm">
+      <thead><tr class="text-left text-xs text-slate-500"><th class="px-3 py-2 whitespace-nowrap">Host</th><th class="px-3 py-2 whitespace-nowrap">Inventory</th><th class="px-3 py-2 whitespace-nowrap">Devices</th></tr></thead>
+      <tbody>${list.map(a => `<tr>
+        <td class="px-3 py-2 whitespace-nowrap">${csEscape(hostName(a))}</td>
+        <td class="px-3 py-2 text-xs whitespace-nowrap ${statusOf(a) === 'Current' ? 'text-slate-500' : 'text-amber-700'}">${csEscape(hostState(a))}</td>
+        <td class="px-3 py-2 text-xs whitespace-nowrap">${csEscape(devCount(a))}</td>
+      </tr>`).join('')}</tbody></table></div>`;
+    const allCurrent = list.length > 0 && list.every(a => statusOf(a) === 'Current');
+    const head = ['VM / client', 'Physical exporter', 'Source bus', 'PCI card · location · port',
+                  'Importer · local bus · VHCI port', 'VID:PID · product'];
+    const body = rows.length
+        ? `<div class="overflow-x-auto"><table class="w-full text-sm">
+      <thead><tr class="text-left text-xs text-slate-500">${head.map(h => `<th class="px-3 py-2 whitespace-nowrap">${csEscape(h)}</th>`).join('')}</tr></thead>
+      <tbody>${rows.join('')}</tbody></table></div>`
+        : csEmpty(allCurrent ? 'No physical USB devices reported.' : 'No physical USB devices verified.',
+            allCurrent ? 'Every host reported a current inventory with no devices.'
+                       : 'Unknown, stale, error or not-reported hosts are not the same as zero devices. See the host status above.');
+    return summary + body
+        + `<p class="text-xs text-slate-500 mt-3">Physical card faults are diagnosed on the exporter (Dongle Diagnostics on that host). A missing import is a transport or origin observation, not proof of failed hardware.</p>`;
+}
+
 // Bind one delegated handler to the persistent Simulations content root.
 function csRemoteUsbBind(root) {
     if (!root || _csRemoteUsbBoundRoots.has(root)) return;
@@ -11413,6 +11611,11 @@ async function csRenderVmServerVh() {
       <div class="hpe-card rounded-lg p-5 shadow-sm">
         <h3 class="text-base font-bold mb-3">Configured pairs</h3>
         ${csRemoteUsbPairs(agents)}
+      </div>
+      <div class="hpe-card rounded-lg p-5 shadow-sm mt-4">
+        <h3 class="text-base font-bold mb-2">Physical USB ownership</h3>
+        <p class="text-xs text-slate-500 mb-3">Read-only. Each row is one physical device. An import is matched to its exporter only by exact source agent and source bus; unmatched imports show Unknown origin. Counts are per-host observations, not a deduplicated fleet total.</p>
+        ${csRemoteUsbInventory(agents)}
       </div>
     </div>`);
     csRemoteUsbBind(csEl('cs-content'));
@@ -11777,6 +11980,9 @@ function csCardSuspicion(entries, ctrls) {
     const byCard = {};
     (entries || []).forEach(e => {
         if (!e) return;
+        // Imported and unknown-role rows are virtual ports on another host: they
+        // have no local physical card, so they never group into one here.
+        if (e.usbip_role === 'import' || e.usbip_role === 'unknown') return;
         // Fall back to the location minus its port when an older agent sends no
         // pci_address — imperfect across identical cards, but better than blind.
         const key = e.pci_address || String(e.location || '').replace(/\s*·\s*port\s.*$/, '');
@@ -12727,7 +12933,7 @@ function _csDiagDongleText(hosts) {
         L.push(`  ${name}: ${(d.lost_since_boot || []).length} LOST since boot / ` +
                `${((d.passed_through || []).length + (d.boot_passthrough || []).length)} passed-through / ` +
                `${((d.lost_transient || []).length + (d.missing_transient || []).length)} transient / ` +
-               `${(d.missing || []).length} missing(roster) / ${d.present_count ?? '?'} present` +
+               `${(d.missing || []).length} missing(roster) / ${d.physical_present_count ?? d.present_count ?? '?'} present` +
                `  boot_baseline=${_bb.count ?? '?'}${_bb.trusted === false ? ' (UNTRUSTED — taken mid-boot)' : ''}` +
                `  uhubctl=${u.supported ? 'SUPPORTED (' + (u.ppps_hubs || []).length + ' PPPS hub)' : u.installed ? 'installed, no PPPS hub' : 'not installed'}`);
         (d.missing || []).forEach(m => L.push(`    ${m.bus_path} [${m.location || 'location unknown'}] ${m.vidpid} ${m.product} — missing ${m.missing_for_s != null ? m.missing_for_s + 's' : '?'}`));
@@ -12739,6 +12945,10 @@ function _csDiagDongleText(hosts) {
         const autoN = (d.power || []).filter(p => p && p.autosuspend_enabled).length;
         L.push(`    autosuspend: ${autoN}/${(d.power || []).length} devices on 'auto'` +
                `   controllers: ${(d.controllers || []).map(c => c.pci_address + ' [' + (c.loc_label || '?') + '] (' + c.device_count + ')').join(' ') || '—'}`);
+        const ri = csRemoteDiagInfo(d);
+        L.push('    remote (informational, not physical failures): ' + (ri.verified
+            ? `imported-present=${ri.present ?? 'not reported'} remote-missing=${ri.missing ?? 'not reported'}`
+            : ri.label));
         const gw = (h.proxmox || {}).guest_watchdog || {};
         if (gw.ran_at) {
             L.push(`    guest-watchdog: checked=${gw.checked} responding=${gw.responding} ` +
@@ -12931,6 +13141,21 @@ function csUhubctlBadge(u) {
     return `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-500" title="${csEscape((u.error || 'not installed') + ' — install: ' + (u.install_hint || 'apt-get install -y uhubctl'))}">uhubctl not installed</span>`;
 }
 
+// Remote (imported) device history from the agent diagnostic. Informational only:
+// an imported device absent here is a transport or origin observation, never a
+// card or physical failure. Unverified or missing history is said so, never a
+// healthy zero.
+function csRemoteDiagInfo(d) {
+    if (!d || d.remote_history_status !== 'current') {
+        return { verified: false, present: null, missing: null,
+                 label: d && d.remote_history_status === 'unverified'
+                     ? 'historical remote detail unverified (not a healthy zero)'
+                     : 'remote history not reported' };
+    }
+    const missing = Array.isArray(d.remote_missing) ? d.remote_missing.length : null;
+    return { verified: true, present: d.remote_present_count ?? null, missing, label: '' };
+}
+
 function _csDongleDiagHost(h) {
     const px = h.proxmox || {};
     const d = px.usb_diagnostics;
@@ -12964,6 +13189,7 @@ function _csDongleDiagHost(h) {
     const ctrls = Array.isArray(d.controllers) ? d.controllers : [];
     const nowS = Date.now() / 1000;
     const age = d.generated_at ? csAgeShort(nowS - d.generated_at) + ' ago' : '—';
+    const ri = csRemoteDiagInfo(d);
 
     // Physical location, recorded by the agent while the dongle was still
     // present. "0000:80:14.0" means nothing at the rack; "PCIe slot 1 · port 3"
@@ -13057,7 +13283,7 @@ function _csDongleDiagHost(h) {
             : '<span class="text-green-600 font-bold">● NONE MISSING</span>'} · collected ${csEscape(age)}</span>
       </div>
       ${csDiagTiles([
-        csDiagTile('Present', String(d.present_count ?? '—'), 'certified, on the bus'),
+        csDiagTile('Present', String(d.physical_present_count ?? d.present_count ?? '—'), 'certified, on the bus'),
         csDiagTile('Missing', String(missing.length), 'was seen, now gone', missing.length ? 'bad' : 'good'),
         csDiagTile('Lost since boot', String(lost.length),
                    bb.trusted === false ? 'baseline taken mid-boot — not authoritative'
@@ -13067,7 +13293,11 @@ function _csDongleDiagHost(h) {
                    (passed.length + bootPt.length) ? 'VM-owned controller — expected' : 'none'),
         csDiagTile('Transient', String(transient.length),
                    `seen < ${csAgeShort(d.inventory_min_age_s || 14400)} — not inventory`),
-        csDiagTile('Ever seen', String(d.known_count ?? '—'), 'persisted roster'),
+        csDiagTile('Ever seen', String(d.physical_known_count ?? d.known_count ?? '—'), 'persisted roster'),
+        csDiagTile('Imported present', ri.verified ? String(ri.present ?? 'Not reported') : 'Unverified',
+                   ri.verified ? 'imported here, informational' : ri.label, ri.verified ? null : 'warn'),
+        csDiagTile('Remote missing', ri.verified ? String(ri.missing ?? 'Not reported') : 'Unverified',
+                   ri.verified ? 'informational: not a card or hardware failure' : ri.label, ri.verified ? null : 'warn'),
         csDiagTile('Autosuspend', `${autoN}/${power.length}`, "power/control=auto", autoN ? 'warn' : null),
         csDiagTile('Kernel events', String(kTotalN), `${csAgeShort(kernel.window_s || 0)} window`,
                    !kernel.available ? 'warn' : (kTotalN ? 'bad' : null)),
