@@ -11350,6 +11350,8 @@ function csRemoteUsbPairs(agents) {
 // imports show "Unknown origin"; a host with no devices list shows "Not
 // reported" rather than a healthy zero.
 function csRemoteUsbInventory(agents) {
+    // Hub _remote_usb_inventory validates roles/timestamps and maps probe errors to Error.
+    // This view consumes that cached API projection, never raw spoke inventories.
     const list = (agents || []).filter(Boolean);
     // Human host name only; the raw agent id is used for the join and never shown.
     const hostName = a => (a && (a.name || a.hostname)) || 'Unnamed host';
