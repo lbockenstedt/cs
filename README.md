@@ -6,6 +6,8 @@ The `cs` spoke module drives synthetic network client simulation, automated test
 
 ---
 
+The Remote USB view shows client/VM-to-dongle ownership through the exact exporter bus and physical card/port. Fleet USB totals are host observations (including imported copies), not unique physical dongles; unknown origins and unverified remote history are explicit. See the canonical [Client-Sim documentation](https://github.com/lbockenstedt/lm/blob/main/docs/cs.md#remote-usb).
+
 ## Repository layout
 
 | Path | What it holds |
