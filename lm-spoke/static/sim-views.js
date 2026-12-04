@@ -1413,6 +1413,9 @@ function csUsbRoleCounts(entries) {
 // sim_phy isn't relayed, so `avail` is "free and not sidelined" — a nonzero
 // avail alongside a "no eligible dongles (type=…)" reason means the spares are
 // the wrong type (wireless vs ethernet) for the configured sim_phy.
+//
+// Imported devices are usable on the importer, so count as assigned/free there;
+// exported devices are not usable on the exporter.
 function csDongleCounts(h) {
     const px = (h && h.proxmox) || {};
     const present = Array.isArray(px.present_usb) ? px.present_usb : [];
@@ -11980,9 +11983,9 @@ function csCardSuspicion(entries, ctrls) {
     const byCard = {};
     (entries || []).forEach(e => {
         if (!e) return;
-        // Imported and unknown-role rows are virtual ports on another host: they
-        // have no local physical card, so they never group into one here.
-        if (e.usbip_role === 'import' || e.usbip_role === 'unknown') return;
+        // Only verified local/export physical rows may be correlated here;
+        // missing, unknown or imported origin must not suggest a physical card failure.
+        if (e.usbip_role !== 'local' && e.usbip_role !== 'export') return;
         // Fall back to the location minus its port when an older agent sends no
         // pci_address — imperfect across identical cards, but better than blind.
         const key = e.pci_address || String(e.location || '').replace(/\s*·\s*port\s.*$/, '');

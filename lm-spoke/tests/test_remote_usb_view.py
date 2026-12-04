@@ -302,10 +302,16 @@ def test_card_suspicion_ignores_imported_and_unknown_rows():
         {"bus_path": "2-1", "port": 2, "pci_address": card, "reason": "reset", "usbip_role": "import"},
         {"bus_path": "3-1", "port": 3, "pci_address": card, "reason": "reset", "usbip_role": "unknown"},
         {"bus_path": "2-2", "port": 4, "pci_address": card, "reason": "reset", "usbip_role": "import"},
+        {"bus_path": "5-1", "port": 5, "pci_address": card, "reason": "reset"},
+        {"bus_path": "5-2", "port": 6, "pci_address": card, "reason": "reset", "usbip_role": "unexpected"},
     ]
     assert _js_run(["csCardSuspicion"], f"csCardSuspicion({json.dumps([local_one] + virtual)}, [])") == []
     groups = _js_run(["csCardSuspicion"], f"csCardSuspicion({json.dumps([local_one, local_two] + virtual)}, [])")
     assert len(groups) == 1 and groups[0]["nPorts"] == 2
+    # Export role: local_two as export should still group with local_one.
+    local_two_exp = dict(local_two, usbip_role='export')
+    groups_exp = _js_run(["csCardSuspicion"], f"csCardSuspicion({json.dumps([local_one, local_two_exp] + virtual)}, [])")
+    assert len(groups_exp) == 1 and groups_exp[0]["nPorts"] == 2
 
 
 def test_inventory_hint_points_card_faults_at_the_exporter():
