@@ -7525,6 +7525,12 @@ async function _csHcPutSnapshot(snap) {
             body.hub_config_enabled = snap.enabled;
         }
         const r = await csFetch(base, { method: 'PUT', body: JSON.stringify(body) });
+        // A write counts only when the reply says saved:true. HTTP 200 alone is not enough:
+        // the standalone route answers saved:false with HTTP 200 when the command fails.
+        if (!r || r.saved !== true) {
+            const why = r && (r.detail || r.message || r.error);
+            throw new Error(typeof why === 'string' && why ? why : 'Configuration was not saved');
+        }
         csPushToast(r, 'Saved');
         return true;
     } catch (e) {
@@ -7782,6 +7788,7 @@ window.csSaveAutoProvConfig = async function () {
     // must not interleave. The snapshot (tenant + values) is taken now, before queueing.
     const saved = await _csHcQueueSnapshot({ tenant: csTenant(), enabled: undefined, autoProvision: true, config });
     if (saved) await _csRefreshApStatusAfterSave();
+    return saved;
 };
 
 // Keeps the Overview/USB auto-provision checkbox + status in sync after a successful save (same
@@ -7789,11 +7796,16 @@ window.csSaveAutoProvConfig = async function () {
 // saves. A refresh failure is logged and toasted as a refresh failure: the config write succeeded.
 async function _csRefreshApStatusAfterSave() {
     if (typeof csRefreshAutoProvStatus !== 'function') return;
+    // csRefreshAutoProvStatus reports its own HTTP/status failures by returning false (it logs them).
+    // Only an unexpected thrown error lands in the catch. Neither path is reported as a failed save.
+    let refreshed = false;
     try {
-        await csRefreshAutoProvStatus();
+        refreshed = await csRefreshAutoProvStatus();
     } catch (e) {
-        console.error('csSaveAutoProvConfig: auto-provision status refresh failed after a saved config', e);
-        showToast('Config saved, but the auto-provision status did not refresh: ' + (e.message || e), 'error');
+        console.error('csSaveAutoProvConfig: auto-provision status refresh threw unexpectedly', e);
+    }
+    if (!refreshed) {
+        showToast('Config saved, but the auto-provision status did not refresh; the status shown may be stale.', 'error');
     }
 }
 
@@ -10036,7 +10048,7 @@ async function csRefreshAutoProvStatus() {
                 ? 'px-3 py-1 rounded-md text-xs font-bold border bg-[#01A982]/10 text-[#01A982] border-[#01A982]'
                 : 'px-3 py-1 rounded-md text-xs font-bold border bg-slate-100 text-slate-500 border-slate-300';
         }
-        if (!st) return;
+        if (!st) return true;
         const csCount = Number(s.cs_enabled_agent_count || 0);
         let html = '';
         // Most common cause of "I enabled Auto-Provisioning but nothing happens":
@@ -10048,9 +10060,11 @@ async function csRefreshAutoProvStatus() {
         st.innerHTML = html;
         // csAutoProvOn is now fresh → re-render the live in-flight panel.
         csAutoProvLivePanel();
+        return true;
     } catch (e) {
         console.error('csRefreshAutoProvStatus: usb-provisioning-status fetch failed (best-effort)', e);
         if (st) st.textContent = 'Status: unavailable';
+        return false;
     }
 }
 
