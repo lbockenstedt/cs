@@ -7513,13 +7513,13 @@ async function _csHcPutSnapshot(snap) {
         const base = '/tenant/' + snap.tenant + '/hub-config?tenant_id=' + snap.tenant;
         const cur = await csFetch(base);
         const merged = Object.assign({}, (cur && cur.hub_config) || {}, snap.config);
-        // Only send the enable flag when this card's toggle checkbox was in the DOM.
-        // Otherwise OMIT it so the route preserves the stored value — a field save
-        // must never silently disable "hub as source of truth".
-        const body = { hub_config: merged };
+        // Always send the enable flag explicitly. The standalone setter treats an omitted
+        // hub_config_enabled as False, so a save that does not own the flag echoes the flag it read.
+        // Only AP On (sets true) and the hub enable checkbox (its own value) change it.
+        const body = { hub_config: merged, hub_config_enabled: !!(cur && cur.hub_config_enabled) };
         if (snap.autoProvision) {
             // Turning Auto-Provision ON must also enable the hub push (mirrors the Overview toggle
-            // in routes.py). Off omits the flag so the stored enable setting is preserved.
+            // in routes.py). Off PRESERVES the fetched flag (sent above), so it cannot disable the hub.
             if (String(merged.usb_auto_provision || '').toLowerCase() === 'on') body.hub_config_enabled = true;
         } else if (snap.enabled !== undefined) {
             body.hub_config_enabled = snap.enabled;
