@@ -7511,7 +7511,7 @@ async function _csHcPutSnapshot(snap) {
         // snapshot, merge our collected fields over it, then PUT the full merged
         // hub_config — the VM Auto-Provisioning card's keys are preserved.
         const base = '/tenant/' + snap.tenant + '/hub-config?tenant_id=' + snap.tenant;
-        const cur = await csFetch(base);
+        const cur = await csFetch(base, { cache: 'no-store' });
         const merged = Object.assign({}, (cur && cur.hub_config) || {}, snap.config);
         // Always send the enable flag explicitly. The standalone setter treats an omitted
         // hub_config_enabled as False, so a save that does not own the flag echoes the flag it read.
