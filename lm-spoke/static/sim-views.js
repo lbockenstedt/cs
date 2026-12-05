@@ -7315,6 +7315,8 @@ async function csInitHostPickers() {
     const tenant = csTenant();
     let hosts = [], loadErr = null;
     try {
+        // Standalone can return hosts: [] on relay failure (cs#308); either way,
+        // saved exclusions remain intact. Fixing that older API behavior is separate.
         const r = await csFetch('/aggregate/proxmox?tenant_id=' + tenant);
         hosts = _csHostCandidates(r && r.hosts);
     } catch (e) {
