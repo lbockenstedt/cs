@@ -10033,6 +10033,8 @@ window.csBackupTemplateToHub = async function (key) {
     });
 };
 
+// Refreshes were already fire-and-forget before the shared save queue.
+// Stale/out-of-order status rendering is tracked separately in cs#309.
 async function csRefreshAutoProvStatus() {
     const st = csEl('cs-autoprov-status');
     try {
