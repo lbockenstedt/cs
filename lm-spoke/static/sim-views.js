@@ -191,7 +191,7 @@ async function csFetch(path, opts = {}) {
     // data instead of blanking with a "backing off" error. Reads only — a
     // mutation still surfaces the 503 so the operator knows it didn't apply.
     const _method = (opts.method || 'GET').toUpperCase();
-    if (res.status === 503 && _method === 'GET' && _csLastGood[url] !== undefined) {
+    if (res.status === 503 && _method === 'GET' && opts.cache !== 'no-store' && _csLastGood[url] !== undefined) {
         window.__csServingStale = true;
         return _csLastGood[url];
     }
@@ -10038,7 +10038,7 @@ window.csBackupTemplateToHub = async function (key) {
 async function csRefreshAutoProvStatus() {
     const st = csEl('cs-autoprov-status');
     try {
-        const s = await csFetch(`/${csTenant()}/usb-provisioning-status?tenant_id=${csTenant()}`);
+        const s = await csFetch(`/${csTenant()}/usb-provisioning-status?tenant_id=${csTenant()}`, { cache: 'no-store' });
         const on = String(s.usb_auto_provision || 'off').toLowerCase() === 'on';
         csAutoProvOn = on;
         // Button reflects STATE (green "Enabled" when on, grey "Disabled" when
