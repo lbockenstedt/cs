@@ -7517,19 +7517,32 @@ async function _csHcPutSnapshot(snap) {
         // Otherwise OMIT it so the route preserves the stored value — a field save
         // must never silently disable "hub as source of truth".
         const body = { hub_config: merged };
-        if (snap.enabled !== undefined) body.hub_config_enabled = snap.enabled;
+        if (snap.autoProvision) {
+            // Turning Auto-Provision ON must also enable the hub push (mirrors the Overview toggle
+            // in routes.py). Off omits the flag so the stored enable setting is preserved.
+            if (String(merged.usb_auto_provision || '').toLowerCase() === 'on') body.hub_config_enabled = true;
+        } else if (snap.enabled !== undefined) {
+            body.hub_config_enabled = snap.enabled;
+        }
         const r = await csFetch(base, { method: 'PUT', body: JSON.stringify(body) });
         csPushToast(r, 'Saved');
+        return true;
     } catch (e) {
-        console.error('csSaveHubConfig: hub-config push failed', e);
+        console.error((snap.autoProvision ? 'csSaveAutoProvConfig' : 'csSaveHubConfig') + ': hub-config push failed', e);
         showToast(e.message, 'error');
+        return false;
     }
 }
 
-window.csSaveHubConfig = function () {
-    const snap = _csHcSnapshot();
+// Every GET-merge-PUT on hub_config (both cards) runs through this one chain.
+// Resolves true only when the PUT succeeded. The chain never rejects.
+function _csHcQueueSnapshot(snap) {
     csHcSaveChain = csHcSaveChain.then(() => _csHcPutSnapshot(snap));
     return csHcSaveChain;
+}
+
+window.csSaveHubConfig = function () {
+    return _csHcQueueSnapshot(_csHcSnapshot());
 };
 
 /* ===========================================================================
@@ -7765,36 +7778,24 @@ window.csSaveAutoProvConfig = async function () {
             if (_p && (_p.value || '').trim()) config['vm_image_' + _i + '_pct'] = _p.value.trim();
         }
     }
-    try {
-        // store.set_hub_config REPLACES (not merges) → GET-merge-PUT so saving
-        // this card does not wipe the Hub Config card's keys (VID/PID lists,
-        // watchdog group, VLANs, VMID range, …).
-        const cur = await csFetch('/tenant/' + csTenant() + '/hub-config');
-        const merged = Object.assign({}, (cur && cur.hub_config) || {}, config);
-        // Mirror the Overview toggle's semantics (POST /toggle-auto-provision,
-        // routes.py): turning Auto-Provision VMs On must also enable hub_config
-        // so the set_hub_config route actually pushes to spokes (it only pushes
-        // `if enabled`, routes.py:996). Without this, saving On here wrote the
-        // key but never pushed it → the Overview checkbox showed On yet the
-        // provision loop never started (the Setup dropdown looked "not linked"
-        // to the real auto-provision the Overview checkbox controls).
-        const autoProvOn = String(merged.usb_auto_provision || '').toLowerCase() === 'on';
-        // The Auto-Provisioning card does NOT own the "hub as source of truth"
-        // toggle — OMIT hub_config_enabled so the route preserves the stored value
-        // (a field edit here must not flip it off). Turning Auto-Provision ON still
-        // enables the hub push, so send true only in that case.
-        const body = { hub_config: merged };
-        if (autoProvOn) body.hub_config_enabled = true;
-        const r = await csFetch('/tenant/' + csTenant() + '/hub-config', { method: 'PUT', body: JSON.stringify(body) });
-        csPushToast(r, 'Saved');
-        // Keep the Overview/USB auto-provision checkbox + status in sync with
-        // this save (same underlying key) so the two controls never drift.
-        try { if (typeof csRefreshAutoProvStatus === 'function') csRefreshAutoProvStatus(); } catch (_) {}
-    } catch (e) {
-        console.error('csSaveAutoProvConfig: hub-config push failed', e);
-        showToast(e.message, 'error');
-    }
+    // Same queue as csSaveHubConfig: each GET-merge-PUT replaces hub_config, so the two cards
+    // must not interleave. The snapshot (tenant + values) is taken now, before queueing.
+    const saved = await _csHcQueueSnapshot({ tenant: csTenant(), enabled: undefined, autoProvision: true, config });
+    if (saved) await _csRefreshApStatusAfterSave();
 };
+
+// Keeps the Overview/USB auto-provision checkbox + status in sync after a successful save (same
+// underlying key). It runs outside the config-write queue, so a slow refresh cannot stall later
+// saves. A refresh failure is logged and toasted as a refresh failure: the config write succeeded.
+async function _csRefreshApStatusAfterSave() {
+    if (typeof csRefreshAutoProvStatus !== 'function') return;
+    try {
+        await csRefreshAutoProvStatus();
+    } catch (e) {
+        console.error('csSaveAutoProvConfig: auto-provision status refresh failed after a saved config', e);
+        showToast('Config saved, but the auto-provision status did not refresh: ' + (e.message || e), 'error');
+    }
+}
 
 async function csRenderSetup() {
     csSetToolbar('');
