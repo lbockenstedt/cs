@@ -157,15 +157,10 @@
             setTimeout(() => location.reload(), 1000);
         }
 
-        // Auto-Provisioning: composes the two cards sim-views.js already has
-        // for this (the structured 5-section card + the remaining flat
-        // knobs), same as the hub's Setup/Proxmox page — neither is wired to
-        // a top-level loadCSData case on its own.
+        // Use the public Setup renderer, including picker initialization;
+        // the card-building helpers are private to sim-views.js.
         async function renderAutoProvisioning() {
-            csSetToolbar('');
-            const apCard = await csSetupAutoProvConfigCard();
-            const hcCard = await csHubConfigCard('/tenant/' + currentTenant + '/hub-config');
-            csSet(`<div class="space-y-4">${apCard}${hcCard}</div>`);
+            await window.CS_CHILD_RENDERERS['Setup::Proxmox']();
         }
 
         // 'Config' bypasses loadCSData's default renderer (csRenderConfig —
