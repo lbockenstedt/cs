@@ -7800,7 +7800,7 @@ async function _csRefreshApStatusAfterSave() {
     // Only an unexpected thrown error lands in the catch. Neither path is reported as a failed save.
     let refreshed = false;
     try {
-        refreshed = await csRefreshAutoProvStatus();
+        refreshed = await csRefreshAutoProvStatus(true);
     } catch (e) {
         console.error('csSaveAutoProvConfig: auto-provision status refresh threw unexpectedly', e);
     }
@@ -10035,10 +10035,10 @@ window.csBackupTemplateToHub = async function (key) {
 
 // Refreshes were already fire-and-forget before the shared save queue.
 // Stale/out-of-order status rendering is tracked separately in cs#309.
-async function csRefreshAutoProvStatus() {
+async function csRefreshAutoProvStatus(requireFresh = false) {
     const st = csEl('cs-autoprov-status');
     try {
-        const s = await csFetch(`/${csTenant()}/usb-provisioning-status?tenant_id=${csTenant()}`, { cache: 'no-store' });
+        const s = await csFetch(`/${csTenant()}/usb-provisioning-status?tenant_id=${csTenant()}`, requireFresh ? { cache: 'no-store' } : {});
         const on = String(s.usb_auto_provision || 'off').toLowerCase() === 'on';
         csAutoProvOn = on;
         // Button reflects STATE (green "Enabled" when on, grey "Disabled" when
