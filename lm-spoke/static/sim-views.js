@@ -270,6 +270,7 @@ const SIM_ROUTES = {
 
     // ── Hub-config (Setup → Hub Config card) ──
     csHubConfigCard:             { m: 'GET',    p: '/tenant/{tenant}/hub-config',                api: 'get_hub_config' },
+    csInitHostPickers:           { m: 'GET',    p: '/aggregate/proxmox',                         api: 'get_proxmox' },
     csSaveHubConfig:             { m: 'PUT',    p: '/tenant/{tenant}/hub-config',                api: 'set_hub_config' },
     csResetHubConfig:            { m: 'POST',   p: '/tenant/{tenant}/hub-config/reset',          api: 'reset_hub_config' },
 
@@ -4572,6 +4573,7 @@ async function csRenderConfigSimulation() {
         `<div class="rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-xs px-4 py-2">GitHub is the source of truth and no API key is configured — the config below is read-only. Add a GitHub API key (Setup → GitHub) or switch Source of Truth to Hub.</div>`;
     const roWrap = cfgWritable ? '' : 'pointer-events-none opacity-60 select-none';
     csSet(`<div class="space-y-4">${sotCard}${roBanner}<div class="${roWrap} space-y-4">${simCard}${uoCard}</div>${hubCard}</div>`);
+    csInitHostPickers();
 }
 
 // ── Config → Engine sub-tab (sim quotas + pool/SSID) ─────────────────
@@ -7164,8 +7166,8 @@ const CS_HUB_CONFIG_FIELDS = [
     { key: 'usb_ignored_vidpids',         label: 'USB Ignored VID:PIDs', type: 'list', ph: '1a2b:3c4d, 5678:9abc  (comma or space separated)', full: true },
     { key: 't1_pci_vidpids',              label: 'T1 PCI VID:PIDs (VM whose PCI passthrough matches → T1)', type: 'list', ph: '1912:0015, 168c:0034  (comma or space separated)', full: true },
     { key: 't3_pci_vidpids',              label: 'T3 PCI VID:PIDs (VM whose PCI passthrough matches → T3)', type: 'list', ph: '168c:0034  (comma or space separated)', full: true },
-    { key: 't1_exclude_hosts',            label: 'T1 Exclude Hosts (hub mode — these hosts do NOT PCI-pass their T1 card; its dongles run as USB/T2 clients)', type: 'list', ph: 'sim-svr-05, sim-svr-06  (hostname or prefix)', full: true },
-    { key: 't3_exclude_hosts',            label: 'T3 Exclude Hosts (hub mode — these hosts do NOT PCI-pass their T3 card; its dongles run as USB/T2 clients)', type: 'list', ph: 'sim-svr-05, sim-svr-06  (hostname or prefix)', full: true },
+    { key: 't1_exclude_hosts',            label: 'T1 Exclude Hosts (hub mode — these hosts do NOT PCI-pass their T1 card; its dongles run as USB/T2 clients)', type: 'hostpick', what: 'T1', full: true },
+    { key: 't3_exclude_hosts',            label: 'T3 Exclude Hosts (hub mode — these hosts do NOT PCI-pass their T3 card; its dongles run as USB/T2 clients)', type: 'hostpick', what: 'T3', full: true },
     { key: 'ignored_hostnames',           label: 'Ignored Hostnames', type: 'list', ph: 'sim-rpi-0000, sim-rpi-0001  (comma or space separated)', full: true },
 ];
 
@@ -7249,6 +7251,183 @@ function _csListDisplay(valRaw, isObj) {
     return arr.map(it => String(it)).join(', ');
 }
 
+const CS_HOST_PICK_MAX = 50;
+
+// Trimmed string, or '' for anything that is not a string (only non-empty strings count).
+function _csStr(v) { return typeof v === 'string' ? v.trim() : ''; }
+
+// Parse a saved exclusion value: a JSON array string, a real array, or comma/space
+// delimited text. Keeps saved spelling, case and legacy prefixes; drops only blanks
+// and exact duplicates.
+function _csParseHostList(valRaw) {
+    let arr = valRaw;
+    if (typeof valRaw === 'string') {
+        const s = valRaw.trim();
+        if (!s) return [];
+        if (s.startsWith('[')) {
+            try { arr = JSON.parse(s); } catch (e) { arr = s.split(/[\s,]+/); }
+        } else {
+            arr = s.split(/[\s,]+/);
+        }
+    }
+    if (!Array.isArray(arr)) return [];
+    const out = [];
+    arr.forEach(x => {
+        const v = typeof x === 'number' ? String(x) : _csStr(x);
+        if (v && !out.includes(v)) out.push(v);
+    });
+    return out;
+}
+
+// Hostnames offered by the picker: the node hostname, else the top-level hostname.
+// Nothing else (no spoke IDs, no CS spoke names). Deduped case-insensitively, naturally sorted.
+function _csHostCandidates(hosts) {
+    const byKey = new Map();
+    (Array.isArray(hosts) ? hosts : []).forEach(h => {
+        const name = _csStr(h && h.proxmox && h.proxmox.node && h.proxmox.node.hostname) || _csStr(h && h.hostname);
+        if (name && !byKey.has(name.toLowerCase())) byKey.set(name.toLowerCase(), name);
+    });
+    return [...byKey.values()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+}
+
+// Placeholder div in the hub-config grid (not a <label>: buttons are not valid inside one).
+// csInitHostPickers fills it in after the card is mounted.
+function _csHostPickPlaceholder(col, valRaw) {
+    const saved = _csParseHostList(valRaw);
+    return `<div class="md:col-span-3">
+      <div class="text-xs text-slate-500 mb-1">${csEscape(col.label)}</div>
+      <div id="cs-hc-${csEscape(col.key)}" data-cs-hostpick="${csEscape(col.key)}" data-cs-hostpick-what="${csEscape(col.what || col.key)}" data-selected="${csEscape(JSON.stringify(saved))}" class="space-y-2">
+        <p class="text-xs text-slate-400">Loading host inventory…</p>
+      </div></div>`;
+}
+
+// Read the picker-owned serialized selection using the same legacy-compatible parser.
+function _csHostPickSelected(el) {
+    return _csParseHostList(el.dataset.selected || '[]');
+}
+
+// Fill every host picker on the page from ONE inventory read. The tenant is captured
+// before the await; if the tenant switched or the picker was re-rendered meanwhile,
+// the result is dropped (stale-render guard).
+async function csInitHostPickers() {
+    const roots = [...document.querySelectorAll('[data-cs-hostpick]')];
+    if (!roots.length) return;
+    const tenant = csTenant();
+    let hosts = [], loadErr = null;
+    try {
+        const r = await csFetch('/aggregate/proxmox?tenant_id=' + tenant);
+        hosts = _csHostCandidates(r && r.hosts);
+    } catch (e) {
+        console.error('csInitHostPickers: host inventory load failed', e);
+        loadErr = e;
+    }
+    if (csTenant() !== tenant) return;
+    roots.forEach(root => { if (root.isConnected) _csRenderHostPicker(root, hosts, loadErr); });
+}
+
+// Render one picker: saved chips with remove buttons, plus a native <select> of matching
+// inventory hosts (max CS_HOST_PICK_MAX). Choosing a host adds it at once, then clears the
+// search. Built with DOM APIs; listeners are bound after the elements exist.
+function _csRenderHostPicker(root, inv, loadErr) {
+    const key = root.dataset.csHostpick;
+    const what = root.dataset.csHostpickWhat || key;
+    let sel = _csHostPickSelected(root);
+    root.replaceChildren();
+
+    const chips = document.createElement('div');
+    chips.className = 'flex flex-wrap gap-1';
+    const search = document.createElement('input');
+    search.type = 'search';
+    search.id = 'cs-hc-' + key + '-search';
+    search.className = 'w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm';
+    search.placeholder = 'Search hostnames…';
+    search.setAttribute('aria-label', 'Search hosts to exclude from ' + what);
+    search.title = 'Type part of a hostname to narrow the ' + what + ' host list';
+    const pick = document.createElement('select');
+    pick.id = 'cs-hc-' + key + '-select';
+    pick.className = 'w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm';
+    pick.setAttribute('aria-label', 'Add a host to ' + what + ' exclusions');
+    pick.title = 'Choose a host to exclude from ' + what + '; it is added immediately';
+    const status = document.createElement('p');
+    status.className = 'text-xs text-slate-500';
+    status.setAttribute('aria-live', 'polite');
+    root.append(chips, search, pick, status);
+
+    if (loadErr) {
+        const err = document.createElement('p');
+        err.className = 'text-xs text-red-600';
+        err.setAttribute('role', 'alert');
+        err.textContent = 'Could not load host inventory: ' + (loadErr.message || loadErr) + '. Saved exclusions can still be removed.';
+        root.append(err);
+        search.disabled = true;
+        pick.disabled = true;
+    }
+
+    // Redraw chips, the dropdown options and the result count from the current selection.
+    const draw = () => {
+        chips.replaceChildren();
+        sel.forEach(name => {
+            const chip = document.createElement('span');
+            chip.className = 'inline-flex items-center gap-1 rounded-full bg-slate-100 text-slate-700 px-2 py-0.5 text-xs';
+            const txt = document.createElement('span');
+            txt.textContent = name;
+            chip.append(txt);
+            if (!loadErr && !inv.some(h => h.toLowerCase() === name.toLowerCase())) {
+                const note = document.createElement('span');
+                note.className = 'text-amber-700';
+                note.textContent = ' (not in inventory)';
+                chip.append(note);
+            }
+            const rm = document.createElement('button');
+            rm.type = 'button';
+            rm.textContent = '×';
+            rm.title = 'Remove ' + name + ' from ' + what + ' exclusions';
+            rm.setAttribute('aria-label', rm.title);
+            rm.addEventListener('click', () => commit(sel.filter(s => s !== name)));
+            chip.append(rm);
+            chips.append(chip);
+        });
+
+        const q = search.value.trim().toLowerCase();
+        const taken = new Set(sel.map(s => s.toLowerCase()));
+        const avail = loadErr ? [] : inv.filter(h => !taken.has(h.toLowerCase()) && (!q || h.toLowerCase().includes(q)));
+        pick.replaceChildren();
+        const ph = document.createElement('option');
+        ph.value = '';
+        ph.textContent = loadErr ? 'Inventory unavailable' : 'Add a host…';
+        pick.append(ph);
+        avail.slice(0, CS_HOST_PICK_MAX).forEach(h => {
+            const o = document.createElement('option');
+            o.value = h;
+            o.textContent = h;
+            pick.append(o);
+        });
+
+        if (loadErr) status.textContent = '';
+        else if (!inv.length) status.textContent = 'No Proxmox hosts found in this tenant’s inventory.';
+        else if (!avail.length) status.textContent = q ? 'No matching hosts.' : 'Every inventory host is already excluded.';
+        else if (avail.length > CS_HOST_PICK_MAX) status.textContent = 'Showing first ' + CS_HOST_PICK_MAX + ' of ' + avail.length + ' matching hosts. Type more of the name to narrow the list.';
+        else status.textContent = avail.length + ' matching host' + (avail.length === 1 ? '' : 's') + '.';
+    };
+
+    // Store the new selection on the placeholder, redraw, then autosave the card.
+    const commit = next => {
+        sel = next;
+        root.dataset.selected = JSON.stringify(sel);
+        draw();
+        csSaveHubConfig();
+    };
+
+    search.addEventListener('input', draw);
+    pick.addEventListener('change', () => {
+        const v = pick.value;
+        if (!v) return;
+        search.value = '';
+        commit(sel.concat([v]));
+    });
+    draw();
+}
+
 async function csHubConfigCard(path) {
     const data = await csFetch(path);
     const enabled = !!(data && data.hub_config_enabled);
@@ -7262,6 +7441,7 @@ async function csHubConfigCard(path) {
     await Promise.all(branchRepos.map(async r => { branchMap[r] = await csFetchBranches(r); }));
     const fields = CS_HUB_CONFIG_FIELDS.map(col => {
         const valRaw = hc[col.key];
+        if (col.type === 'hostpick') return _csHostPickPlaceholder(col, valRaw);
         const valStr = (valRaw != null && typeof valRaw !== 'object') ? String(valRaw)
                      : (typeof valRaw === 'object' && valRaw != null) ? JSON.stringify(valRaw) : '';
         const label = `<label class="text-xs text-slate-500 ${col.full ? 'md:col-span-3' : ''}">${csEscape(col.label)}`;
@@ -7292,16 +7472,21 @@ window.csHcToggleEnabled = function (checked) {
     csSaveHubConfig();
 };
 
-window.csSaveHubConfig = async function () {
-    // Mirror webui-hub saveHubConfig: skip empty fields; list fields are sent as
-    // the raw comma/space-delimited string and the hub normalizes them to lists
-    // (normalize_hub_config_lists); scalars (incl. numbers) are sent as strings —
-    // the spoke stores them as-is and normalizes the on/off keys via
-    // _normalize_relay_enabled.
+// Autosaves run one at a time. Each save is a GET-merge-PUT, so two overlapping saves
+// could overwrite each other's rapid selections. The chain never rejects: _csHcPutSnapshot
+// reports its own errors, so one failed save does not stop the next.
+let csHcSaveChain = Promise.resolve();
+
+// Snapshot the card's values now, not when the queued save runs: the user may keep
+// editing, or the tenant may switch, while the save waits its turn. Mirrors webui-hub
+// saveHubConfig: empty fields are skipped; list fields go as the raw delimited string
+// (the hub normalizes them); host pickers always send their array, so [] clears a list.
+function _csHcSnapshot() {
     const config = {};
     CS_HUB_CONFIG_FIELDS.forEach(col => {
         const el = csEl('cs-hc-' + col.key);
         if (!el) return;
+        if (col.type === 'hostpick') { config[col.key] = _csHostPickSelected(el); return; }
         const v = (el.value || '').trim();
         if (!v) return;
         if (col.type === 'list') {
@@ -7312,25 +7497,37 @@ window.csSaveHubConfig = async function () {
             config[col.key] = v;
         }
     });
+    const enEl = csEl('cs-hc-enabled');
+    return { tenant: csTenant(), enabled: enEl ? !!enEl.checked : undefined, config };
+}
+
+// One GET-merge-PUT for a snapshot. Uses only the snapshot's tenant, never a fresh csTenant().
+async function _csHcPutSnapshot(snap) {
     try {
         // store.set_hub_config REPLACES (not merges), so two cards that each own a
         // subset of hub_config keys would wipe each other on save. GET the current
         // snapshot, merge our collected fields over it, then PUT the full merged
         // hub_config — the VM Auto-Provisioning card's keys are preserved.
-        const cur = await csFetch('/tenant/' + csTenant() + '/hub-config');
-        const merged = Object.assign({}, (cur && cur.hub_config) || {}, config);
-        // Only send the enable flag when this card's toggle checkbox is actually in
-        // the DOM. Otherwise OMIT it so the route preserves the stored value — a
-        // field save must never silently disable "hub as source of truth".
-        const _enEl = csEl('cs-hc-enabled');
+        const base = '/tenant/' + snap.tenant + '/hub-config?tenant_id=' + snap.tenant;
+        const cur = await csFetch(base);
+        const merged = Object.assign({}, (cur && cur.hub_config) || {}, snap.config);
+        // Only send the enable flag when this card's toggle checkbox was in the DOM.
+        // Otherwise OMIT it so the route preserves the stored value — a field save
+        // must never silently disable "hub as source of truth".
         const body = { hub_config: merged };
-        if (_enEl) body.hub_config_enabled = !!_enEl.checked;
-        const r = await csFetch('/tenant/' + csTenant() + '/hub-config', { method: 'PUT', body: JSON.stringify(body) });
+        if (snap.enabled !== undefined) body.hub_config_enabled = snap.enabled;
+        const r = await csFetch(base, { method: 'PUT', body: JSON.stringify(body) });
         csPushToast(r, 'Saved');
     } catch (e) {
         console.error('csSaveHubConfig: hub-config push failed', e);
         showToast(e.message, 'error');
     }
+}
+
+window.csSaveHubConfig = function () {
+    const snap = _csHcSnapshot();
+    csHcSaveChain = csHcSaveChain.then(() => _csHcPutSnapshot(snap));
+    return csHcSaveChain;
 };
 
 /* ===========================================================================
@@ -8627,6 +8824,7 @@ async function csRenderSetupProxmox() {
           <h3 class="text-sm font-bold text-slate-500 uppercase tracking-wider mb-2">Hub Config ${helpIcon('cs', null, 'Simulations help')}</h3>
           <p class="text-xs text-slate-400 mb-3">Remaining hub-owned knobs (reclone schedule, VMID range, VLANs, USB VID/PID lists, watchdog group). Pushed to the spoke on save.</p>
         </div>${card}${resetBar}</div>`);
+        csInitHostPickers();
     } catch (e) { console.error('csRenderSetupProxmox: proxmox config load failed', e); csSet(csErrorBox('Could not load Proxmox config', e)); }
 }
 
