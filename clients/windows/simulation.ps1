@@ -69,12 +69,12 @@ function Get-AdapterInventory {
     foreach ($adapter in (Get-NetAdapter -ErrorAction SilentlyContinue)) {
         $name = [string]$adapter.Name
         if ([string]::IsNullOrWhiteSpace($name)) { continue }
-        $desc = [string]$adapter.InterfaceDescription
-        $media = 'other'
-        if ($name -match 'wi-fi|wireless|wlan' -or $desc -match 'wi-fi|wireless|wlan|802\.11') {
-            $media = 'wireless'
-        } elseif ($name -match 'ethernet|eth' -or $desc -match 'ethernet|gigabit|usb.*lan|usb.*ethernet|realtek|intel') {
-            $media = 'wired'
+        # Same classifier as the sim selectors: hardware metadata, never the name.
+        $media = switch (Get-AdapterMediaType -Adapter $adapter) {
+            'wireless' { 'wireless' }
+            'ethernet' { 'wired' }
+            'unknown' { 'unknown' }
+            default { 'other' }
         }
         $isDefault = $false
         if ($defaultIfIndex -ne $null -and $adapter.ifIndex -eq $defaultIfIndex) {
@@ -85,6 +85,9 @@ function Get-AdapterInventory {
             mac = [string]$adapter.MacAddress
             media_type = $media
             is_default_route = $isDefault
+            # Additive: true only for a wired management NIC (169.253/169.254), the same
+            # Test-ManagementAdapter rule the wired selector uses. media_type stays truthful.
+            is_management = [bool](Test-ManagementAdapter -Adapter $adapter)
         }
     }
     return $items
@@ -114,9 +117,18 @@ function Send-Status {
             }
         }
 
+        # Fresh transport readiness (presence only). Only a ready transport reports standard
+        # sims as active; the configured-on flags stay in config for diagnostics.
+        $transportReady = [bool](Test-SimTransportAvailable)
+        # Not ready: stop the standard workers BEFORE publishing the false status. A stop
+        # that leaves workers running is reported in the payload's errors.
+        $script:statusErrors = @($script:statusErrors | Where-Object { $_ -ne 'standard sims still running after stop' })
+        if (-not $transportReady -and -not (Stop-StandardSims -ScriptRoot $scriptRoot)) {
+            Add-StatusError 'standard sims still running after stop'
+        }
         $activeSimulations = @()
         foreach ($name in @('dns_fail','dns_latency','collab','iperf','download','www_traffic','www_discover','rogue_dns','rogue_dns_burst','ping_test','ssidpw_fail','auth_fail','mac_auth_fail','dhcp_fail','client_offline')) {
-            if ((Get-Variable -Name $name -Scope Script -ValueOnly -ErrorAction SilentlyContinue) -eq 'on') {
+            if ($transportReady -and (Get-Variable -Name $name -Scope Script -ValueOnly -ErrorAction SilentlyContinue) -eq 'on') {
                 $activeSimulations += $name
             }
         }
@@ -137,6 +149,8 @@ function Send-Status {
             active_simulations = $activeSimulations
             config = @{
                 sim_phy = [string]$script:sim_phy
+                usb_sim_phy = [string]$script:usb_sim_phy
+                sim_transport_ready = $transportReady
                 dot1x_eap = [string]$script:dot1x_eap
                 kill_switch = [string]$script:kill_switch
                 dns_fail = [string]$script:dns_fail
@@ -247,6 +261,9 @@ function Connect-Wifi {
     # (connect_1x.ps1) or open (connect_open.ps1) per Get-SimSsidAuth. Mirrors the
     # Linux simulation.sh sourcing network_common.sh + connect_psk.sh +
     # connect_1x.sh + connect_open.sh.
+    # A wired (or radio-less) client never touches Wi-Fi: return false before any
+    # association attempt.
+    if (-not (Test-WifiAllowed)) { return $false }
     return [bool](Connect-WifiPsk)
 }
 
@@ -255,6 +272,9 @@ function Manage-Connection {
         [string]$Action,
         [int]$WaitTime
     )
+
+    # Guard before anything enables or cycles the radio.
+    if (-not (Test-WifiAllowed)) { return $false }
 
     $adapter = Get-WifiAdapter
     if (-not $adapter) {
@@ -344,19 +364,37 @@ function Clear-WifiMacSpoof {
 function Test-ScriptRunning {
     param([string]$ScriptName)
 
-    return [bool](Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like "*${ScriptName}*" } |
-        Select-Object -First 1)
+    # Exact-path check: running means a standard worker for this script under $scriptRoot.
+    # If the process snapshot itself fails, report running, so nothing is relaunched blind.
+    try {
+        return [bool](@(Get-StandardSimTree -ScriptRoot $scriptRoot -OnlyScript $ScriptName) | Select-Object -First 1)
+    } catch {
+        Write-SimDebug "Cannot inspect $ScriptName workers; skipping launch: $($_.Exception.Message)"
+        return $true
+    }
 }
 
 function Run-Simulation {
     param([string]$ScriptName)
 
+    # Launch guard first: with no matching transport, start nothing (before any process
+    # check or Start-Process) and stop workers still running, in case the hardware went
+    # away since the last gate.
+    $transportReady = [bool](Test-SimTransportAvailable)
+    if (-not $transportReady) {
+        Stop-StandardSims -ScriptRoot $scriptRoot | Out-Null
+        return
+    }
     $scriptPath = Join-Path $scriptRoot $ScriptName
     if (-not (Test-Path -LiteralPath $scriptPath)) {
         return
     }
 
+    $invoke = ". $(Convert-ToSingleQuotedLiteral $scriptPath)"
+    # Pass the parent's resolved PHY so the child uses the same radio/wire (not Wi-Fi first).
+    if ($ScriptName -eq 'dhcp_fail.ps1') {
+        $invoke += " -Phy $(Convert-ToSingleQuotedLiteral $script:sim_phy)"
+    }
     $command = @(
         "`$global:rn = $($global:rn)",
         "`$global:rn_iperf_port = $($global:rn_iperf_port)",
@@ -364,7 +402,7 @@ function Run-Simulation {
         "`$global:rn_ping_size = $($global:rn_ping_size)",
         "`$global:ping_address = $(Convert-ToSingleQuotedLiteral $script:ping_address)",
         "`$global:iperf_server = $(Convert-ToSingleQuotedLiteral $script:iperf_server)",
-        ". $(Convert-ToSingleQuotedLiteral $scriptPath)"
+        $invoke
     ) -join '; '
 
     Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $command) -WindowStyle Hidden | Out-Null
@@ -410,16 +448,24 @@ function Apply-UserOverrides {
     }
 }
 
-# Windows manual addressing persists across reboot. Recover before connecting,
-# even if the sim flag is now off; never interrupt a still-running instance.
-if ((Test-Path 'C:\Scripts\rogue_dns.ps1') -and -not (Test-ScriptRunning -ScriptName 'rogue_dns.ps1')) {
-    & 'C:\Scripts\rogue_dns.ps1' -RestoreOnly
-}
-if ((Test-Path 'C:\Scripts\rogue_dns_burst.ps1') -and -not (Test-ScriptRunning -ScriptName 'rogue_dns_burst.ps1')) {
-    & 'C:\Scripts\rogue_dns_burst.ps1' -RestoreOnly
+# Windows manual addressing persists across reboot, and a forced stop can skip the
+# rollback. Recover on EVERY outer pass, before the transport and connection gates,
+# even if the sim flag is now off; never interrupt a still-running instance. A failure
+# is logged and the saved state stays for the next pass.
+function Restore-RogueDnsState {
+    foreach ($name in @('rogue_dns.ps1', 'rogue_dns_burst.ps1')) {
+        $path = Join-Path $scriptRoot $name
+        if (-not (Test-Path -LiteralPath $path) -or (Test-ScriptRunning -ScriptName $name)) { continue }
+        try {
+            & $path -RestoreOnly
+        } catch {
+            Write-SimDebug "$name -RestoreOnly failed; saved state kept, retrying next pass: $($_.Exception.Message)"
+        }
+    }
 }
 
 while ($true) {
+    Restore-RogueDnsState
     $global:iniConfig = Parse-IniFile 'C:\Scripts\simulation.conf'
 
     $script:username = Get-SimUsername
@@ -540,6 +586,17 @@ while ($true) {
     )
     $script:wwwTrafficConfigured = $script:www_traffic
 
+    # Resolve the effective PHY after the overrides. An unresolvable value is an invalid
+    # config: log it, back off with a bounded sleep and skip this iteration. Never guess.
+    $rawPhy = $script:sim_phy
+    $script:sim_phy = Get-EffectiveSimPhy -Current $script:sim_phy
+    if ($script:sim_phy -eq 'unknown' -or -not (Test-SimTransportAvailable)) {
+        Write-SimDebug "ERROR: sim_phy '$rawPhy' is unresolved or has no matching transport hardware; skipping this iteration"
+        Stop-StandardSims -ScriptRoot $scriptRoot | Out-Null
+        Send-Status -Iteration 0
+        Start-Sleep -Seconds 60
+        continue
+    }
     if (Test-Path -LiteralPath $killSwitchPath) {
         $globalKillRaw = Get-Content -LiteralPath $killSwitchPath -ErrorAction SilentlyContinue | Select-Object -First 1
         $globalKill = [string]$globalKillRaw
@@ -576,21 +633,26 @@ while ($true) {
     if ($script:sim_phy -eq 'ethernet' -and $wladapter) {
         Disable-NetAdapter -Name $wladapter.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
     }
-    if ($script:sim_phy -eq 'wireless' -and $eadapter) {
+    # Never disable a wired management NIC identified by its link-local address.
+    if ($script:sim_phy -eq 'wireless' -and $eadapter -and -not (Test-ManagementAdapter -Adapter $eadapter)) {
         Disable-NetAdapter -Name $eadapter.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
     }
 
     $gateway = Get-DefaultGateway
-    if ((Test-GatewayReachable -Gateway $gateway) -and $script:sim_phy -eq 'wireless' -and $wladapter) {
+    # A reachable gateway is success for a wired client with no WLAN; a wireless client
+    # needs its Wi-Fi adapter as well. Only a wireless client with a radio retries Wi-Fi.
+    if ((Test-GatewayReachable -Gateway $gateway) -and ($script:sim_phy -eq 'ethernet' -or ($script:sim_phy -eq 'wireless' -and $wladapter))) {
         Write-SimDebug 'Successful network connection - Pre-Simulation'
         Write-SimDebug 'In Pre-Simulation'
     } else {
         Write-SimDebug 'Network connection failed'
         Write-SimDebug 'In Pre-Simulation'
-        Start-Sleep -Seconds 15
-        $wladapter = Get-WifiAdapter
-        [void](Connect-Wifi)
-        Start-Sleep -Seconds 15
+        if (Test-WifiAllowed) {
+            Start-Sleep -Seconds 15
+            $wladapter = Get-WifiAdapter
+            [void](Connect-Wifi)
+            Start-Sleep -Seconds 15
+        }
         $gateway = Get-DefaultGateway
     }
 
@@ -617,11 +679,22 @@ while ($true) {
             if ($script:rapid_update -eq 'on') {
                 . 'C:\Scripts\update.ps1'
             }
+            # Transport recheck after rapid update, before gateway/connect/dispatch work.
+            # A lost or unmatched adapter reports, pauses and breaks to the outer retry.
+            if (-not (Test-SimTransportAvailable)) {
+                Write-SimDebug "standard transport lost (sim_phy=$($script:sim_phy)); pausing standard sims"
+                Stop-StandardSims -ScriptRoot $scriptRoot | Out-Null
+                Send-Status -Iteration $z
+                Start-Sleep -Seconds 10
+                break
+            }
+            # Same reselection as the outer gate: the availability check does not set these.
             $wladapter = Get-WifiAdapter
+            $eadapter = Get-EthernetAdapter
             $gateway = Get-DefaultGateway
             $script:gateway_reachable = Test-GatewayReachable -Gateway $gateway
             Send-Status -Iteration $z
-            if ((($script:ssidpw_fail -eq 'on') -or ($script:auth_fail -eq 'on') -or ($script:mac_auth_fail -eq 'on')) -and $null -ne $wladapter) {
+            if ((($script:ssidpw_fail -eq 'on') -or ($script:auth_fail -eq 'on') -or ($script:mac_auth_fail -eq 'on')) -and (Test-WifiAllowed)) {
                 $correctSsidpw = get_value $script:simulation_id 'ssidpw'
                 if ($script:ssidpw_fail -eq 'on') {
                     # Fast wrong-password loop (<=~6s/attempt) so the "WPA Passphrase
@@ -676,15 +749,22 @@ while ($true) {
                 } else {
                     Write-SimDebug 'Network connection failed'
                     Write-SimDebug 'In Simulation Loop'
-                    Write-SimDebug 'Attempting to reset adapter'
-                    Start-Sleep -Seconds 15
-                    $wladapter = Get-WifiAdapter
-                    Remove-WifiProfile -ProfileName (Get-TargetSsid)
-                    [void](Connect-Wifi)
-                    if ($wladapter) {
-                        Write-SimDebug "WLAN Adapter name $($wladapter.Name)"
+                    # Wi-Fi reset only for a wireless client with a radio; a wired client
+                    # gets one bounded wait and no radio touch. A missing adapter never
+                    # costs the full wait.
+                    if (Test-WifiAllowed) {
+                        Write-SimDebug 'Attempting to reset adapter'
+                        Start-Sleep -Seconds 15
+                        $wladapter = Get-WifiAdapter
+                        Remove-WifiProfile -ProfileName (Get-TargetSsid)
+                        [void](Connect-Wifi)
+                        if ($wladapter) {
+                            Write-SimDebug "WLAN Adapter name $($wladapter.Name)"
+                        }
+                        Start-Sleep -Seconds 15
+                    } else {
+                        Start-Sleep -Seconds 15
                     }
-                    Start-Sleep -Seconds 15
                     $gateway = Get-DefaultGateway
                     if (Test-GatewayReachable -Gateway $gateway) {
                         Write-SimDebug 'Successful network connection'
@@ -782,16 +862,17 @@ while ($true) {
     Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\Scripts\apt_update.ps1') -WindowStyle Hidden | Out-Null
 
     # Foreground lifecycle window, deliberately not a Run-Simulation traffic job.
-    if ($script:client_offline -eq 'on' -and $script:kill_switch -ne 'on' -and -not (Test-ScriptRunning -ScriptName 'client_offline.ps1')) {
+    if ($script:client_offline -eq 'on' -and $script:kill_switch -ne 'on' -and (Test-SimTransportAvailable) -and -not (Test-ScriptRunning -ScriptName 'client_offline.ps1')) {
         & 'C:\Scripts\client_offline.ps1' $script:sim_phy
     }
 
     if ($script:allow_offline -in @('on', 'yes')) {
         Write-SimDebug 'Bringing all interfaces down'
-        if ($wladapter) {
+        # Guard teardown: the management NIC is never disabled.
+        if ($wladapter -and -not (Test-ManagementAdapter -Adapter $wladapter)) {
             Disable-NetAdapter -Name $wladapter.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
         }
-        if ($eadapter) {
+        if ($eadapter -and -not (Test-ManagementAdapter -Adapter $eadapter)) {
             Disable-NetAdapter -Name $eadapter.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
         }
         Write-SimDebug "Sleeping for $($script:rn_offline_time) seconds"
@@ -801,7 +882,8 @@ while ($true) {
         if ($eadapter) {
             Enable-NetAdapter -Name $eadapter.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
         }
-        if ($wladapter) {
+        # Re-enable Wi-Fi only for a wireless client; a wired client never cycles its radio.
+        if ($wladapter -and (Test-WifiAllowed)) {
             Enable-NetAdapter -Name $wladapter.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
         }
         Write-SimDebug '------------------------------'

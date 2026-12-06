@@ -54,6 +54,7 @@ function Connect-WifiOpen {
         [int]$ScanCap = 0,
         [bool]$Track = $true
     )
+    if (-not (Test-WifiAllowed)) { return $false }
 
     $targetSsid = Get-SimTargetSsid
     if ([string]::IsNullOrWhiteSpace($targetSsid)) {

@@ -85,11 +85,264 @@ derive_bucket() {
 # pattern included `ens` while simulation.sh's didn't; the superset wins.
 # `enx*` (USB-Ethernet/wired-dongle MAC-keyed naming) is included so a T2
 # wired dongle isn't missed the way it was before this fix.
-detect_wlan_adapter() {
-  wladapter=$(ip -br a 2>/dev/null | grep "wlx\|wlan" | cut -d ' ' -f '1')
+# NetworkManager device types that are never a radio or a wired port (virtual
+# bridges/bonds/tunnels, cellular modems, other non-network devices). A name that
+# looks like wl*/en*/eth* must not turn these into wireless or wired.
+_NM_OTHER_TYPES=" bridge bond team vlan vxlan veth tun tap dummy loopback macvlan ipvlan gsm cdma wwan wimax infiniband bluetooth olpc-mesh wifi-p2p generic ovs-bridge ovs-interface ovs-port vrf "
+
+# Classify interface $1 as wireless | wired | other. The NAME is only a last
+# resort, so enx*/eth* radios and non-wl* wifi are classified by their facts:
+#   1. a sysfs wireless/ or phy80211/ dir          -> wireless (any name)
+#   2. NetworkManager GENERAL.TYPE                  -> wifi/802-11-wireless = wireless,
+#      ethernet/802-3-ethernet = wired, a recognized virtual/cellular type = other
+#   3. sysfs present (no useful NM answer)          -> device + type 1 = wired, else other
+#   4. sysfs absent and NM unavailable/unrecognized -> name fallback: wl* wireless,
+#      en*/eth* wired, anything else other
+# A "@peer" suffix (veth pairs) is stripped. Root is ${_CS_SYS_CLASS_NET:-/sys/class/net}
+# (overridable so tests can use a synthetic tree).
+_adapter_media_type() {
+  local name="${1%%@*}" sys nm
+  sys="${_CS_SYS_CLASS_NET:-/sys/class/net}/$name"
+  if [[ -e "$sys/wireless" || -e "$sys/phy80211" ]]; then echo wireless; return 0; fi
+  nm=$(nmcli -g GENERAL.TYPE device show "$name" 2>/dev/null | head -1)
+  case "$nm" in
+    wifi|802-11-wireless) echo wireless; return 0 ;;
+    ethernet|802-3-ethernet) echo wired; return 0 ;;
+  esac
+  if [[ -n "$nm" && "$_NM_OTHER_TYPES" == *" $nm "* ]]; then echo other; return 0; fi
+  if [[ -d "$sys" ]]; then
+    if [[ -e "$sys/device" && "$(cat "$sys/type" 2>/dev/null)" == 1 ]]; then echo wired; else echo other; fi
+    return 0
+  fi
+  case "$name" in
+    wl*) echo wireless ;;
+    en*|eth*) echo wired ;;
+    *) echo other ;;
+  esac
 }
+
+# Interface names from `ip -br link`, loopback skipped and "@peer" stripped, one
+# per line in ip's order. The selectors take the FIRST match, so the pick is
+# deterministic.
+_adapter_names() {
+  ip -br link 2>/dev/null | awk '$1 != "lo" { sub(/@.*/, "", $1); print $1 }'
+}
+
+# True when interface $1 has a 169.253/169.254 link-local (APIPA) address, i.e. a
+# management NIC with no DHCP lease. Only the wired selector skips these; the
+# inventory still lists them.
+_adapter_apipa() {
+  ip -4 -o addr show dev "$1" 2>/dev/null | grep -q 'inet 169\.25[34]\.'
+}
+
+# Sets $wladapter to the first wireless interface (see _adapter_media_type), or "".
+detect_wlan_adapter() {
+  local n
+  wladapter=""
+  while read -r n; do
+    if [[ "$(_adapter_media_type "$n")" == wireless ]]; then wladapter="$n"; return 0; fi
+  done < <(_adapter_names)
+}
+
+# Sets $eadapter to the first wired interface that is not a management APIPA NIC, or "".
 detect_eth_adapter() {
-  eadapter=$(ip -br a 2>/dev/null | grep "enx\|enp\|eno\|eth0\|eth1\|eth2\|eth3\|eth4\|eth5\|eth6\|ens" | cut -d ' ' -f '1')
+  local n
+  eadapter=""
+  while read -r n; do
+    [[ "$(_adapter_media_type "$n")" == wired ]] || continue
+    _adapter_apipa "$n" && continue
+    eadapter="$n"; return 0
+  done < <(_adapter_names)
+}
+
+# Presence-only transport check for the current sim_phy: true when the matching
+# physical interface exists (wireless -> detect_wlan_adapter, ethernet ->
+# detect_eth_adapter). No carrier, DHCP, gateway, route or enabled-state tests.
+# wladapter/eadapter are local so the selectors never change the caller's globals.
+# Any other sim_phy (unknown, invalid, empty) is unavailable.
+sim_transport_available() {
+  local wladapter="" eadapter=""
+  case "${sim_phy:-}" in
+    wireless) detect_wlan_adapter; [[ -n "$wladapter" ]] ;;
+    ethernet) detect_eth_adapter; [[ -n "$eadapter" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+# Standard sim scripts this client launches from run_simulation (Linux). Basenames
+# only: launch, single-instance checks and stop all match the exact full path
+# <dir>/<name>, never a substring. client_offline and the T3/iot, update and agent scripts are not standard
+# sims and are never matched.
+STANDARD_SIM_SCRIPTS="dns_fail.sh dns_latency.sh dhcp_fail.sh collab.sh iperf.sh download.sh ping_test.sh www_traffic.sh www_discover.sh rogue_dns.sh rogue_dns_burst.sh"
+
+# Directory the standard sim scripts run from. Overridable so tests can use a tree.
+_standard_sim_dir() { printf '%s' "${_CS_SCRIPTS_DIR:-/usr/local/scripts}"; }
+
+# Read one kernel identity record: parent, session, start ticks and process state.
+# The final ") " closes comm even when a process name contains spaces or ")".
+_proc_stat() {
+  local pid="$1" stat tail
+  local -a fields
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  stat=$(<"${_CS_PROC_ROOT:-/proc}/$pid/stat") 2>/dev/null || return 1
+  [[ "${stat%% *}" == "$pid" && "$stat" == *") "* ]] || return 1
+  tail="${stat##*) }"
+  read -r -a fields <<< "$tail"
+  [[ ${#fields[@]} -ge 20 ]] || return 1
+  [[ "${fields[1]}" =~ ^[0-9]+$ && "${fields[3]}" =~ ^[0-9]+$ && "${fields[19]}" =~ ^[0-9]+$ ]] || return 1
+  printf '%s %s %s %s\n' "${fields[1]}" "${fields[3]}" "${fields[19]}" "${fields[0]}"
+}
+
+# Stable process records: "pid ppid sid start_ticks state args". Bracket cmdline
+# with stat reads so a recycled PID cannot acquire its predecessor's arguments.
+_proc_snapshot() {
+  local root="${_CS_PROC_ROOT:-/proc}" entry pid before after args
+  local parent session started state next_parent next_session next_start next_state
+  [[ -d "$root" && -r "$root" && -x "$root" ]] || return 1
+  for entry in "$root"/[0-9]*; do
+    pid="${entry##*/}"
+    before=$(_proc_stat "$pid") || continue
+    args=$(tr '\000\r\n' '   ' < "$entry/cmdline" 2>/dev/null) 2>/dev/null || continue
+    after=$(_proc_stat "$pid") || continue
+    read -r parent session started state <<< "$before"
+    read -r next_parent next_session next_start next_state <<< "$after"
+    [[ "$started" == "$next_start" ]] || continue
+    printf '%s %s %s %s %s %s\n' "$pid" "$next_parent" "$next_session" "$started" "$next_state" "$args"
+  done
+}
+
+# Print the PIDs of standard sim workers from the snapshot on stdin: a process whose
+# command line is exactly "bash <dir>/<name>" (optionally followed by arguments).
+# $2 limits the match to one basename; empty means every allowlisted script.
+_standard_sim_roots() {
+  awk -v dir="$1" -v only="${2:-}" -v allow="$STANDARD_SIM_SCRIPTS" '
+    BEGIN {
+      n = split(allow, names, " ")
+      for (i = 1; i <= n; i++) want[names[i]] = 1
+      if (only != "") { delete want; want[only] = 1 }
+      prefix = "bash " dir "/"
+    }
+    {
+      args = ""
+      for (i = 6; i <= NF; i++) args = args (i > 6 ? " " : "") $i
+      if (index(args, prefix) != 1) next
+      name = substr(args, length(prefix) + 1)
+      sub(/ .*/, "", name)
+      if (name in want) print $1
+    }'
+}
+
+# Print pid:start-tick identities to stop from ONE snapshot on stdin: each root,
+# its descendants (this includes a worker that moved to its own process group, as
+# GNU timeout does), and the members of a session the ROOT ITSELF leads (a worker that
+# setsid started, with its tee child). A session is expanded only when sid[root]==root;
+# a legacy worker that merely sits in another session (the orchestrator's, or any
+# other) gets its descendants stopped and nothing else, so unrelated peers in that
+# session survive. Never this shell or its ancestors.
+_standard_sim_closure() {
+  awk -v dir="$1" -v self="$$" -v allow="$STANDARD_SIM_SCRIPTS" '
+    BEGIN {
+      n = split(allow, names, " ")
+      for (i = 1; i <= n; i++) want[names[i]] = 1
+      prefix = "bash " dir "/"
+    }
+    {
+      pid = $1; par[pid] = $2; sid[pid] = $3; started[pid] = $4
+      args = ""
+      for (i = 6; i <= NF; i++) args = args (i > 6 ? " " : "") $i
+      kids[$2] = kids[$2] " " pid
+      if (index(args, prefix) == 1) {
+        name = substr(args, length(prefix) + 1); sub(/ .*/, "", name)
+        if (name in want) root[pid] = 1
+      }
+    }
+    END {
+      # Protect this shell and its ancestors.
+      p = self
+      while (p in par && !(p in prot) && p + 0 > 1) { prot[p] = 1; p = par[p] }
+      # A root that leads its own session owns that session.
+      for (r in root) if (sid[r] == r && !(r in prot)) sess[r] = 1
+      for (q in par) if ((sid[q] in sess) && !(q in prot)) member[q] = 1
+      # Breadth-first closure over children, from roots and session members.
+      for (q in root) queue[++qn] = q
+      for (q in member) queue[++qn] = q
+      for (i = 1; i <= qn; i++) {
+        q = queue[i]
+        if (q in seen || (q in prot)) continue
+        seen[q] = 1
+        m = split(kids[q], ks, " ")
+        for (j = 1; j <= m; j++) if (!(ks[j] in seen)) queue[++qn] = ks[j]
+      }
+      for (q in seen) print q ":" started[q]
+    }'
+}
+
+# True only while this PID still names the captured live kernel process.
+_pid_is() {
+  local record parent session started state
+  record=$(_proc_stat "$1") || return 1
+  read -r parent session started state <<< "$record"
+  [[ "$started" == "$2" && "$state" != Z && "$state" != X ]]
+}
+
+# Print captured pid:start-tick identities that still exist, excluding reused PIDs.
+_alive_pids() {
+  local identity
+  for identity in "$@"; do
+    _pid_is "${identity%%:*}" "${identity#*:}" || continue
+    printf '%s ' "$identity"
+  done
+}
+
+# Revalidate immediately before each signal, never signalling a recycled identity.
+# Like the Windows creation-time guard, this is a check, not an atomic pidfd send.
+_signal_sim_pids() {
+  local sig="$1" identity pid
+  shift
+  for identity in "$@"; do
+    pid="${identity%%:*}"
+    if _pid_is "$pid" "${identity#*:}"; then
+      kill "$sig" "$pid" 2>/dev/null || echo "standard sims: $sig failed for $pid" >&2
+    fi
+  done
+}
+
+# True when a standard sim for basename $1 is running from the exact script path.
+standard_sim_running() {
+  local snap
+  if ! snap=$(_proc_snapshot); then
+    echo "standard sims: cannot read the process table; skipping launch" >&2
+    return 0
+  fi
+  [[ -n "$(printf '%s\n' "$snap" | _standard_sim_roots "$(_standard_sim_dir)" "$1")" ]]
+}
+
+# Stop every standard sim worker and its closure, for a not-ready transport or a
+# lost adapter. Sends TERM, waits a few seconds, then KILL, and verifies. Returns 1 and
+# logs the survivors when any are still alive, so the caller can surface it. It never
+# touches T3/iot, updates, the agent or any other path.
+stop_standard_sims() {
+  local dir snap pids alive i
+  dir=$(_standard_sim_dir)
+  snap=$(_proc_snapshot) || { echo "standard sims: cannot read the process table" | tee -a "${LOG_FILE:-/dev/null}"; return 1; }
+  pids=$(printf '%s\n' "$snap" | _standard_sim_closure "$dir")
+  [[ -z "$pids" ]] && return 0
+  echo "stopping standard sim workers: $pids" | tee -a "${LOG_FILE:-/dev/null}"
+  # Bounded TERM wait, then KILL the survivors, then verify once more.
+  _signal_sim_pids -TERM $pids
+  for i in 1 2 3; do
+    alive=$(_alive_pids $pids)
+    [[ -z "$alive" ]] && return 0
+    sleep 1
+  done
+  _signal_sim_pids -KILL $alive
+  sleep 1
+  alive=$(_alive_pids $pids)
+  if [[ -n "$alive" ]]; then
+    echo "standard sims still running after SIGKILL: $alive" | tee -a "${LOG_FILE:-/dev/null}"
+    return 1
+  fi
+  return 0
 }
 
 # Enumerate EVERY non-loopback interface (not just the default-route one that
@@ -100,28 +353,31 @@ detect_eth_adapter() {
 # report_status); detect_phy_type/detect_wlan_adapter/detect_eth_adapter stay
 # local-only (dashboard display, connect/reset targeting).
 # Sets $adapters_json — a JSON array of
-#   {"name","mac","media_type":"wired"|"wireless"|"other","is_default_route"}
+#   {"name","mac","media_type":"wired"|"wireless"|"other","is_default_route","is_management"}
+# is_management is additive: true only for a wired interface that has a
+# 169.253/169.254 APIPA address (the same _adapter_apipa condition the wired
+# selector uses). media_type stays truthful for every interface.
 detect_adapter_inventory() {
   adapters_json="[]"
-  local default_iface entries="" first=true line name mac media is_default
+  local default_iface entries="" first=true line name mac media is_default is_mgmt
   default_iface=$(ip route show default 2>/dev/null \
     | awk '/default/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
   while read -r line; do
     [[ -z "$line" ]] && continue
     name=$(awk '{print $1}' <<<"$line")
+    name="${name%%@*}"
     [[ "$name" == "lo" ]] && continue
     mac=$(awk '{print $3}' <<<"$line")
     [[ "$mac" =~ ^[0-9a-fA-F:]{17}$ ]] || mac=""
-    case "$name" in
-      wl*) media="wireless" ;;   # any wl* (wlp PCI / wlx USB / wlan legacy / wlo onboard / wls slot) — align with detect_phy_type so an onboard wlo* radio isn't misfiled "other" and locked out of wireless-only sims
-      en*|eth*) media="wired" ;;
-      *) media="other" ;;
-    esac
+    # Same classifier as the selectors and detect_phy_type (sysfs/NM first, name last).
+    media=$(_adapter_media_type "$name")
     is_default=false
     [[ "$name" == "$default_iface" ]] && is_default=true
+    is_mgmt=false
+    [[ "$media" == wired ]] && _adapter_apipa "$name" && is_mgmt=true
     [[ $first == true ]] && first=false || entries+=","
-    entries+=$(printf '{"name":"%s","mac":"%s","media_type":"%s","is_default_route":%s}' \
-      "$(json_escape "$name")" "$(json_escape "$mac")" "$media" "$is_default")
+    entries+=$(printf '{"name":"%s","mac":"%s","media_type":"%s","is_default_route":%s,"is_management":%s}' \
+      "$(json_escape "$name")" "$(json_escape "$mac")" "$media" "$is_default" "$is_mgmt")
   done < <(ip -br link 2>/dev/null)
   adapters_json="[${entries}]"
 }
@@ -150,14 +406,16 @@ detect_phy_type() {
   # Belt-and-suspenders: never classify off a link-local-only (169.254 APIPA)
   # interface — a NIC that never got a real DHCP lease. (A gateway-less iface
   # can't hold a default route, so this only guards a pathological route.)
-  if ! ip -4 -o addr show dev "$iface" 2>/dev/null | grep 'inet ' | grep -qv '169\.254\.'; then
+  if ! ip -4 -o addr show dev "$iface" 2>/dev/null | grep 'inet ' | grep -qv '169\.25[34]\.'; then
     return 0
   fi
   base="${iface%%@*}"
-  case "$base" in
-    wl*)  phy_type="wireless"; _detect_wifi_std "$iface" ;;
-    en*|eth*) phy_type="ethernet" ;;
-    *)    phy_type="$base" ;;
+  # Same classifier as the adapter selectors and the inventory, so the active PHY
+  # and the reported media_type always agree for the default-route interface.
+  case "$(_adapter_media_type "$base")" in
+    wireless) phy_type="wireless"; _detect_wifi_std "$base" ;;
+    wired)    phy_type="ethernet" ;;
+    *)        phy_type="$base" ;;
   esac
 }
 # Resolve the negotiated 802.11 standard from `iw dev <iface> link`'s TX line.
@@ -206,6 +464,45 @@ apply_overrides() {
   for _k in "${CS_OVERRIDE_KEYS[@]}"; do
     apply_override "$_k"
   done
+}
+
+# The provisioned USB type wins over bucket/user intent on every refresh.
+# Treat the legacy file as strictly validated DATA, never source or eval it.
+resolve_sim_phy() {
+  local file="${_CS_PHY_OVERRIDE_FILE:-/usr/local/scripts/usb-phy-override.conf}"
+  local value="${sim_phy:-wireless}" raw="" invalid=false hint=false
+  sim_phy=unknown
+  usb_sim_phy=""
+  if [[ -e "$file" || -L "$file" ]]; then
+    hint=true
+    usb_sim_phy=unknown
+    if [[ ! -f "$file" || ! -r "$file" ]]; then
+      invalid=true
+    else
+      # read -d '' reports success only if it encounters a NUL; reject that,
+      # extra lines, and executable syntax rather than accepting a prefix.
+      if IFS= read -r -d '' raw < "$file"; then invalid=true; fi
+      raw="${raw%$'\n'}"
+      raw="${raw%$'\r'}"
+      case "$raw" in
+        sim_phy=wired|sim_phy=ethernet|sim_phy=wireless) value="${raw#sim_phy=}" ;;
+        *) invalid=true ;;
+      esac
+    fi
+  fi
+  if [[ "$invalid" != true ]]; then
+    case "$value" in
+      wired|ethernet) sim_phy=ethernet ;;
+      wireless) sim_phy=wireless ;;
+    esac
+    if [[ "$sim_phy" != unknown ]]; then
+      [[ "$hint" == true ]] && usb_sim_phy="$sim_phy"
+      return 0
+    fi
+  fi
+  printf '%s\n' '[phy] invalid transport configuration or USB hint; network actions disabled' \
+    | tee -a "${LOG_FILE:-/usr/local/scripts/sim.log}" >&2
+  return 1
 }
 
 # ── JSON string escaping ────────────────────────────────────────────────────

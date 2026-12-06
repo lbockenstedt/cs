@@ -1107,14 +1107,34 @@ class SimQuotaEngine:
         """Media types ("wired"/"wireless") present in this client's self-
         reported adapter inventory (``c["adapters"]``, from the heartbeat —
         see client_registry.apply_status). Empty set = no inventory reported
-        yet (fresh client, or a client-sim build that predates this field)."""
-        # Collect wired/wireless from each adapter.
+        yet (fresh client, or a client-sim build that predates this field).
+
+        A certified USB media hint in the client's reported config narrows the
+        inventory: ``ethernet`` keeps only "wired", ``wireless`` only
+        "wireless", and ``unknown`` or a malformed hint keeps nothing. The
+        result is always a subset of the adapters actually reported, so a hint
+        can never create media the client does not have. No hint keeps the full
+        inventory, as before. A management NIC (is_management true: a wired
+        169.253/169.254 address) is never counted as sim media."""
+        # Collect wired/wireless from each adapter. A management NIC (wired
+        # 169.253/169.254, reported as is_management) is never sim media, so a
+        # management-only client has no media. Only an explicit False (or an
+        # absent flag) counts as non-management; any other value fails closed.
         media = set()
         for a in (c.get("adapters") or []):
-            m = (a or {}).get("media_type")
+            a = a or {}
+            m = a.get("media_type")
+            if a.get("is_management") not in (None, False):
+                continue
             if m in ("wired", "wireless"):
                 media.add(m)
-        return media
+        import sim_config  # local import: sim_config imports sim_quota, not this module
+        hint = sim_config.usb_phy_from_config(c.get("config"))
+        if hint is None:
+            return media
+        if hint == "unknown":
+            return set()
+        return media & {"wired" if hint == "ethernet" else "wireless"}
 
     def _media_ok(self, c: Dict[str, Any], sim_id: str) -> bool:
         """Media gate: SIM_META tags assoc_fail/ssidpw_fail "wireless" (no
@@ -1129,7 +1149,43 @@ class SimQuotaEngine:
         missing/empty adapter data — a client that hasn't reported yet is
         ineligible for wired/wireless sims (not "any" ones) until it does, so
         the reporting gap can't reproduce a wireless-only sim landing on a
-        wired-only client."""
+        wired-only client.
+
+        An UNKNOWN transport blocks every quota type, including "any" and
+        presence quotas (empty sim_id). The client runs no simulation with an
+        unknown phy, so it must not hold a quota. It is unknown when its
+        certified USB hint is "unknown" or malformed, or when it reports no
+        valid hint and its config sim_phy is "unknown". A valid certified hint
+        wins over a stale config sim_phy. With no hint at all, the legacy
+        behaviour below is kept.
+
+        A client that reports sim_transport_ready must report a strict JSON true
+        for any standard sim; false, null or any other value fails closed. A
+        valid hint also needs matching non-management media, even for "any" and
+        presence sims. Readiness never overrides a missing, mismatched or
+        management-only inventory, and a true readiness never overrides an
+        unknown hint."""
+        # Unknown transport blocks all quota types, checked before the
+        # presence shortcut below. The import is local: sim_config imports
+        # sim_quota, not this module.
+        import sim_config
+        cfg = c.get("config")
+        hint = sim_config.usb_phy_from_config(cfg)
+        if hint == "unknown" or (hint is None and isinstance(cfg, dict)
+                                 and cfg.get("sim_phy") == "unknown"):
+            return False
+        # Readiness: a client that reports sim_transport_ready must send a strict
+        # JSON true to run any standard sim. Anything else (false, null, a string
+        # or any other truthy value) fails closed, before the presence/any
+        # shortcuts. A missing field is an old client and keeps the legacy path.
+        if isinstance(cfg, dict) and "sim_transport_ready" in cfg \
+                and cfg["sim_transport_ready"] is not True:
+            return False
+        # A valid certified hint must still have matching non-management media,
+        # even for presence and "any" sims. A readiness true cannot override a
+        # missing, mismatched or management-only inventory.
+        if hint in ("ethernet", "wireless") and not self._client_media(c):
+            return False
         # No sim means no media requirement.
         if not sim_id:
             return True
@@ -2117,6 +2173,16 @@ class SimQuotaEngine:
                     if c is None:
                         # Vanished from the registry — drop the dead entry.
                         assigned.pop(h, None)
+                        continue
+                    # Media/transport gate for RETAINED holders, before the flag and
+                    # offline checks: a holder whose transport is now unknown, or
+                    # whose media no longer matches, is released even while its
+                    # heartbeat is live. Otherwise an offline stale holder is kept
+                    # as "producing" and counted fulfilled.
+                    if not self._media_ok(c, sim_id):
+                        await self._release(h, sim_id, from_site, key)
+                        assigned.pop(h, None)
+                        actions["released"] += 1
                         continue
                     if sim_id and not self._has_sim_on(c, sim_id):
                         # Lost the sim override (human cleared it) — drop from

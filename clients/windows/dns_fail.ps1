@@ -173,6 +173,7 @@ while ((Get-Date) -lt $stopAt) {
 }
 
 # Let any lookups still in flight clear.
+foreach ($p in $inflight) { $p.WaitForExit() }
 if ($bailed) {
     # Hold until the gateway is stable again so the recovering USB bus isn't
     # re-contended before this run exits (next run's start gate resumes the flood).
