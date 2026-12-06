@@ -15,10 +15,164 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 
 import pytest
 
 LINUX = pathlib.Path(__file__).resolve().parents[2] / "clients" / "linux"
+
+# Authoritative producer matrix. A USB hint file wins when present; without one
+# the configured [simulation] sim_phy decides. Columns: USB file tag (None = no
+# file), configured sim_phy, expected effective sim_phy, expected usb_sim_phy,
+# expected active_simulations.
+PHY_CASES = [
+    ("wired", "wireless", "ethernet", "ethernet", ["dns_fail", "auth_fail"]),
+    ("wireless", "wired", "wireless", "wireless", ["dns_fail", "auth_fail"]),
+    ("other", "wireless", "unknown", "unknown", []),
+    (None, "wireless", "wireless", "", ["dns_fail", "auth_fail"]),
+    (None, "ethernet", "ethernet", "", ["dns_fail", "auth_fail"]),
+    (None, "unknown", "unknown", "", []),
+    (None, "bogus", "unknown", "", []),
+]
+
+
+def _media_ok_on(config, sim_id):
+    """Feed a captured producer config to the real engine media gate (no inventory)."""
+    src = str(pathlib.Path(__file__).resolve().parents[1] / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from sim_quota_engine import SimQuotaEngine
+    return SimQuotaEngine.__new__(SimQuotaEngine)._media_ok(
+        {"config": config, "adapters": []}, sim_id)
+
+
+@pytest.mark.parametrize("usb,configured,sim,usb_expected,active", PHY_CASES)
+def test_real_status_payload_carries_the_resolved_usb_flag(
+        tmp_path, usb, configured, sim, usb_expected, active):
+    """The producer reports the effective PHY it runs with, not only the USB hint.
+
+    A valid PHY reports its configured-on sims as active. An unknown or invalid
+    PHY runs no sim, so it reports none as active. The configured dns_fail and
+    auth_fail stay on in config for diagnostics. The gate agrees with the PHY.
+    """
+    hint = tmp_path / "usb-phy-override.conf"
+    if usb is not None:
+        hint.write_text(f"sim_phy={usb}\n")
+    status = tmp_path / "client-status.json"
+    source = _read("simulation.sh")
+    function = re.search(r"^report_status\(\) \{\n.*?^\}", source, re.M | re.S).group(0)
+    function = function.replace("/usr/local/scripts/client-status.json", str(status))
+    body = function + """
+_dns_ceiling_saved() { printf 0; }
+web_server=on; server_url=https://example.invalid; hostname=test-client; platform=linux
+""" + f'sim_phy={configured}; wladapter=""; error_log=()\n' + """dns_fail=on; auth_fail=on
+resolve_sim_phy || true
+report_status 0
+"""
+    result, _ = _run(tmp_path, body, _CS_PHY_OVERRIDE_FILE=str(hint))
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(status.read_text())
+    cfg = payload["config"]
+    assert cfg["sim_phy"] == sim
+    assert cfg["usb_sim_phy"] == usb_expected
+    assert payload["active_simulations"] == active
+    assert cfg["dns_fail"] == "on" and cfg["auth_fail"] == "on"
+    assert _media_ok_on(cfg, "dns_fail") is (sim != "unknown")
+    assert _media_ok_on(cfg, "") is (sim != "unknown")
+
+
+def _cache_worker_payload(tmp_path, *, usb=None, configured="wireless", status=None):
+    """Run dashboard.sh run_cache_worker for ONE iteration and return its heartbeat.
+
+    The worker's status file goes to a tmp path. `status` (a dict) writes that
+    file so the authoritative-forwarding branch runs. None leaves it absent, so
+    the locally built fallback runs. `usb` writes the USB hint; None leaves it
+    absent. Network commands are stubbed. `sleep` exits, ending the loop after
+    its first iteration.
+    """
+    hint = tmp_path / "usb-phy-override.conf"
+    if usb is not None:
+        hint.write_text(f"sim_phy={usb}\n")
+    status_file = tmp_path / "client-status.json"
+    if status is not None:
+        status_file.write_text(json.dumps(status))
+    payload_out = tmp_path / "heartbeat.json"
+    cache = tmp_path / "cache"
+    source = _read("dashboard.sh")
+    fn = re.search(r"^run_cache_worker\(\) \{\n.*?^\}", source, re.M | re.S).group(0)
+    fn = fn.replace("/usr/local/scripts/client-status.json", str(status_file))
+    body = f"""
+CACHE_DIR="{cache}"; HOSTNAME=test-client; refresh_rate=60
+web_server=on; server_url=https://example.invalid
+refresh_config() {{
+  kill_switch=off; sim_load=5; ssid=lab; wsite=MIA; simulation_id=s1
+  dns_fail=on; auth_fail=on; sim_phy="{configured}"
+  resolve_sim_phy || true
+}}
+detect_phy_type() {{ phy_type=wireless; }}
+curl() {{
+  local a prev=""
+  for a in "$@"; do
+    if [[ "$prev" == -d ]]; then printf '%s' "$a" > "{payload_out}"; fi
+    prev="$a"
+  done
+  printf '{{}}'
+}}
+sleep() {{ exit 0; }}
+""" + fn + "\nrun_cache_worker\n"
+    result, _ = _run(tmp_path, body, _CS_PHY_OVERRIDE_FILE=str(hint))
+    assert result.returncode == 0, result.stderr
+    return json.loads(payload_out.read_text())
+
+
+@pytest.mark.parametrize("usb,configured,sim,usb_expected,active", PHY_CASES)
+def test_dashboard_fallback_reports_resolved_phy_and_gates_active(
+        tmp_path, usb, configured, sim, usb_expected, active):
+    """The dashboard's local fallback heartbeat carries the same PHY truth as the producer."""
+    payload = _cache_worker_payload(tmp_path, usb=usb, configured=configured)
+    cfg = payload["config"]
+    assert cfg["sim_phy"] == sim
+    assert cfg["usb_sim_phy"] == usb_expected
+    assert payload["active_simulations"] == active
+    assert cfg["dns_fail"] == "on" and cfg["auth_fail"] == "on"
+    assert _media_ok_on(cfg, "dns_fail") is (sim != "unknown")
+    assert _media_ok_on(cfg, "") is (sim != "unknown")
+
+
+def test_dashboard_forwards_authoritative_status_unchanged(tmp_path):
+    """A real simulation.sh status file is forwarded with its PHY and actives untouched."""
+    authoritative = {
+        "hostname": "test-client", "simulation_id": "s1", "platform": "linux",
+        "iteration": 7, "connected_ssid": "", "gateway_reachable": False,
+        "active_simulations": ["auth_fail"], "errors": [], "adapters": [],
+        "config": {"sim_phy": "ethernet", "usb_sim_phy": "ethernet",
+                   "dns_fail": "off", "auth_fail": "on"},
+    }
+    payload = _cache_worker_payload(tmp_path, usb=None, configured="unknown",
+                                    status=authoritative)
+    assert payload["iteration"] == 7
+    assert payload["active_simulations"] == ["auth_fail"]
+    assert payload["config"] == authoritative["config"]
+
+
+def test_agent_fallback_status_marks_unknown_phy_and_reports_no_sims():
+    """The agent's no-status fallback declares its PHY unknown and claims no sims.
+
+    The fallback is built with no authoritative status. It must not look like a
+    legacy client, and it must not qualify for any quota.
+    """
+    source = _read("agent.sh")
+    match = re.search(r"^def fallback_status\(\):\n.*?(?=^def load_status)", source, re.M | re.S)
+    assert match, "fallback_status not found in agent.sh"
+    ns = {"hostname": "test-client", "platform": "linux",
+          "detect_has_usb": lambda: False,
+          "_iot_fields": lambda: {"iot_capable": False, "iot_capacity": 0}}
+    exec(match.group(0), ns)
+    st = ns["fallback_status"]()
+    assert st["config"] == {"sim_phy": "unknown"}
+    assert st["active_simulations"] == []
+    assert _media_ok_on(st["config"], "dns_fail") is False
+    assert _media_ok_on(st["config"], "") is False
 
 # Records every nmcli call. `device show` reports $NM_TYPE (the media type the
 # real helper reads), `device wifi list` reports $SSID_LIST, `device status`
@@ -204,39 +358,6 @@ connect_wifi 1
     assert "device wifi connect HomeSSID password test-password ifname wlan0" in calls
 
 
-@pytest.mark.parametrize("tag,expected,active", [
-    ("wired", "ethernet", ["dns_fail", "auth_fail"]),
-    ("wireless", "wireless", ["dns_fail", "auth_fail"]),
-    ("other", "unknown", []),
-])
-def test_real_status_payload_carries_the_resolved_usb_flag(tmp_path, tag, expected, active):
-    """The producer sends the same validated USB flag used by connection dispatch.
-
-    A valid tag reports its configured-on sims as active. An unknown transport
-    runs no sim, so it reports none as active, while the config flags stay on
-    for diagnostics.
-    """
-    hint = tmp_path / "usb-phy-override.conf"
-    hint.write_text(f"sim_phy={tag}\n")
-    status = tmp_path / "client-status.json"
-    source = _read("simulation.sh")
-    function = re.search(r"^report_status\(\) \{\n.*?^\}", source, re.M | re.S).group(0)
-    function = function.replace("/usr/local/scripts/client-status.json", str(status))
-    body = function + """
-_dns_ceiling_saved() { printf 0; }
-web_server=on; server_url=https://example.invalid; hostname=test-client; platform=linux
-sim_phy=wireless; wladapter=""; error_log=()
-dns_fail=on; auth_fail=on
-resolve_sim_phy || true
-report_status 0
-"""
-    result, _ = _run(tmp_path, body, _CS_PHY_OVERRIDE_FILE=str(hint))
-    assert result.returncode == 0, result.stderr
-    payload = json.loads(status.read_text())
-    assert payload["active_simulations"] == active
-    assert payload["config"]["dns_fail"] == "on"
-    assert payload["config"]["auth_fail"] == "on"
-    assert payload["config"]["usb_sim_phy"] == expected
 
 
 @pytest.mark.parametrize(
