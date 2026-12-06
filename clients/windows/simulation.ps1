@@ -363,6 +363,11 @@ function Run-Simulation {
         return
     }
 
+    $invoke = ". $(Convert-ToSingleQuotedLiteral $scriptPath)"
+    # Pass the parent's resolved PHY so the child uses the same radio/wire (not Wi-Fi first).
+    if ($ScriptName -eq 'dhcp_fail.ps1') {
+        $invoke += " -Phy $(Convert-ToSingleQuotedLiteral $script:sim_phy)"
+    }
     $command = @(
         "`$global:rn = $($global:rn)",
         "`$global:rn_iperf_port = $($global:rn_iperf_port)",
@@ -370,7 +375,7 @@ function Run-Simulation {
         "`$global:rn_ping_size = $($global:rn_ping_size)",
         "`$global:ping_address = $(Convert-ToSingleQuotedLiteral $script:ping_address)",
         "`$global:iperf_server = $(Convert-ToSingleQuotedLiteral $script:iperf_server)",
-        ". $(Convert-ToSingleQuotedLiteral $scriptPath)"
+        $invoke
     ) -join '; '
 
     Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $command) -WindowStyle Hidden | Out-Null

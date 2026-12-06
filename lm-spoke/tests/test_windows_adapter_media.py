@@ -64,7 +64,7 @@ def _function(source: str, name: str) -> str:
     return match.group(0)
 
 
-@pytest.mark.parametrize("filename", ["simulation.ps1", "startup.ps1", "dashboard.ps1"])
+@pytest.mark.parametrize("filename", ["simulation.ps1", "startup.ps1", "dashboard.ps1", "dhcp_fail.ps1"])
 def test_complete_orchestrator_parses(tmp_path, filename):
     """Whole scripts must parse, not just the individual extracted helpers."""
     path = str(WINDOWS / filename).replace("'", "''")
@@ -365,3 +365,126 @@ def test_manage_connection_on_wireless_enables_then_connects(tmp_path):
                adapters=[_adapter("Ethernet 3", 5, **WIFI)], phy="'wireless'")
     assert out["result"] is True
     assert out["calls"] == ["enable:Ethernet 3", "connect"]
+
+
+# ---------------------------------------------------------------------------
+# dhcp_fail.ps1: the child uses the PHY the parent resolved and fails closed on
+# missing or invalid media. Only with no PHY and no USB hint does it keep the
+# legacy wifi-first pick. The selection block is run from the real file with the
+# hint path redirected into the test sandbox.
+# ---------------------------------------------------------------------------
+
+DHCP_FAIL_PS = WINDOWS / "dhcp_fail.ps1"
+DHCP_HINT_LITERAL = r"'C:\Scripts\usb-phy-override.conf'"
+
+
+def _dhcp_fail_selection(tmp_path, phy, hint=None):
+    """Return a PowerShell body that runs dhcp_fail.ps1's adapter-selection block.
+
+    The block is taken from the real file. Its hint path points at the sandbox, and
+    `exit 1` becomes a catchable throw, so the scenario reports exited=true.
+    """
+    text = DHCP_FAIL_PS.read_text(encoding="utf-8")
+    start = text.rfind("\n", 0, text.index("resolve the active uplink adapter")) + 1
+    block = text[start:text.index("$adapter = Get-NetAdapter -Name $iface")]
+    hint_file = tmp_path / "usb-phy-override.conf"
+    if hint is not None:
+        hint_file.write_text(hint)
+    quoted = str(hint_file).replace("'", "''")
+    block = block.replace(DHCP_HINT_LITERAL, f"'{quoted}'").replace("exit 1", "throw 'DHCP_FAIL_EXIT'")
+    return (f"$Phy = {phy}\n$exited = $false\ntry {{\n{block}\n}} catch {{\n"
+            "    if ($_.Exception.Message -ne 'DHCP_FAIL_EXIT') { throw }\n"
+            "    $exited = $true\n}\n")
+
+
+def _select_dhcp_adapter(tmp_path, phy, adapters, ips=(), hint=None):
+    """Run the selection block with the given adapters and return iface and exited."""
+    body = _dhcp_fail_selection(tmp_path, phy, hint) + _emit("iface = $iface; exited = $exited")
+    return _run(tmp_path, body, adapters=adapters, ips=ips)
+
+
+BOTH_ADAPTERS = [_adapter("Ethernet", 2, **ETH), _adapter("Ethernet 3", 5, **WIFI)]
+
+
+@pytest.mark.parametrize("phy,iface", [("'ethernet'", "Ethernet"), ("'wireless'", "Ethernet 3")],
+                         ids=["ethernet", "wireless"])
+def test_dhcp_fail_explicit_phy_selects_that_media(tmp_path, phy, iface):
+    """Dual-adapter box: the parent's PHY picks that adapter, not the radio first."""
+    out = _select_dhcp_adapter(tmp_path, phy, BOTH_ADAPTERS)
+    assert out["iface"] == iface
+    assert out["exited"] is False
+
+
+@pytest.mark.parametrize("phy,adapters,ips", [
+    ("'ethernet'", [_adapter("Ethernet 3", 5, **WIFI)], []),   # no wired NIC
+    ("'wireless'", [_adapter("Ethernet", 2, **ETH)], []),      # no radio
+    ("'ethernet'", BOTH_ADAPTERS, [_ip(2, "169.254.5.5")]),    # wired NIC is management
+], ids=["no-wire", "no-radio", "wire-is-management"])
+def test_dhcp_fail_missing_requested_media_exits_without_fallback(tmp_path, phy, adapters, ips):
+    """A requested PHY with no matching adapter exits: no other media, no management NIC."""
+    out = _select_dhcp_adapter(tmp_path, phy, adapters, ips=ips)
+    assert not out["iface"]
+    assert out["exited"] is True
+
+
+@pytest.mark.parametrize("phy", ["'bogus'", "'unknown'"])
+def test_dhcp_fail_unknown_requested_phy_exits(tmp_path, phy):
+    """An unknown PHY exits before any adapter is chosen, even with both media present."""
+    out = _select_dhcp_adapter(tmp_path, phy, BOTH_ADAPTERS)
+    assert not out["iface"]
+    assert out["exited"] is True
+
+
+def test_dhcp_fail_invalid_usb_hint_exits(tmp_path):
+    """A malformed USB hint with no supplied PHY exits before any adapter is chosen."""
+    out = _select_dhcp_adapter(tmp_path, "''", BOTH_ADAPTERS, hint="sim_phy=other\n")
+    assert not out["iface"]
+    assert out["exited"] is True
+
+
+@pytest.mark.parametrize("phy,hint,iface", [
+    ("'wireless'", "sim_phy=wired\n", "Ethernet"),
+    ("'ethernet'", "sim_phy=wireless\n", "Ethernet 3"),
+], ids=["wired-hint-beats-wireless", "wireless-hint-beats-ethernet"])
+def test_dhcp_fail_usb_hint_wins_over_contrary_phy(tmp_path, phy, hint, iface):
+    """A valid USB hint is authoritative: the real resolver overrides a contrary PHY."""
+    out = _select_dhcp_adapter(tmp_path, phy, BOTH_ADAPTERS, hint=hint)
+    assert out["iface"] == iface
+    assert out["exited"] is False
+
+
+def test_dhcp_fail_standalone_without_phy_or_hint_is_wifi_first(tmp_path):
+    """Legacy standalone run (no PHY, no hint) still prefers the radio when both exist."""
+    out = _select_dhcp_adapter(tmp_path, "''", BOTH_ADAPTERS)
+    assert out["iface"] == "Ethernet 3"
+    assert out["exited"] is False
+
+
+def test_dhcp_fail_standalone_wired_only_uses_the_wired_nic(tmp_path):
+    """Legacy standalone run on a wired-only box falls through to the wired NIC."""
+    out = _select_dhcp_adapter(tmp_path, "''", [_adapter("Ethernet", 2, **ETH)])
+    assert out["iface"] == "Ethernet"
+
+
+def test_dhcp_fail_declares_phy_param_as_first_statement():
+    """-Phy is the first executable statement, before the dot-sourcing lines."""
+    code = [line.strip() for line in DHCP_FAIL_PS.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")]
+    assert code[0] == "param([string]$Phy = '')"
+
+
+def test_run_simulation_passes_resolved_phy_only_to_dhcp_fail(tmp_path):
+    """Run-Simulation appends -Phy for dhcp_fail.ps1 and leaves other children unchanged."""
+    source = (WINDOWS / "simulation.ps1").read_text(encoding="utf-8")
+    body = (_function(source, "Convert-ToSingleQuotedLiteral") + _function(source, "Run-Simulation")
+            + "function Start-Process { param($FilePath, $ArgumentList, $WindowStyle)"
+              " [void]$script:calls.Add([string]$ArgumentList[-1]) }\n"
+            + f"$scriptRoot = '{WINDOWS}'\n$script:sim_phy = 'ethernet'\n"
+              "$script:ping_address = '10.0.0.1'\n$script:iperf_server = '10.0.0.2'\n"
+              "Run-Simulation -ScriptName 'dhcp_fail.ps1'\n"
+              "Run-Simulation -ScriptName 'dns_fail.ps1'\n")
+    out = _run(tmp_path, body + _emit("n = 0"))
+    dhcp_cmd, dns_cmd = out["calls"]
+    assert "dhcp_fail.ps1" in dhcp_cmd
+    assert dhcp_cmd.endswith(" -Phy 'ethernet'")
+    assert "-Phy" not in dns_cmd

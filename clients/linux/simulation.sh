@@ -659,6 +659,11 @@ run_simulation() {
       # in the log only.
       nohup bash "/usr/local/scripts/$script" 2>&1 | tee -a /usr/local/scripts/sim.log &
       ;;
+    dhcp_fail.sh)
+      # Pass the parent's resolved PHY so the child picks the same radio/wire the
+      # parent certified (its own name grep chose Wi-Fi first). Unknown fails closed.
+      nohup bash "/usr/local/scripts/$script" "--phy=${sim_phy:-unknown}" >> /usr/local/scripts/sim.log 2>&1 &
+      ;;
     *)
       nohup bash "/usr/local/scripts/$script" >> /usr/local/scripts/sim.log 2>&1 &
       ;;

@@ -13,6 +13,7 @@ wiring is checked from source text.
 import pathlib
 import json
 import re
+import shutil
 import subprocess
 
 import pytest
@@ -322,3 +323,202 @@ def test_touched_scripts_pass_bash_syntax(name):
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+# ---------------------------------------------------------------------------
+# dhcp_fail: the child uses the PHY its parent resolved, fails closed on missing
+# or invalid media, and keeps the standalone wifi-first pick only when no PHY or
+# USB hint is supplied. The real script runs in a sandbox: its system paths and
+# /sys/class/net are rewritten, and ip, nmcli, python3 and sleep are stubs, so
+# no networking happens.
+# ---------------------------------------------------------------------------
+
+DHCP_FAIL = LINUX / "dhcp_fail.sh"
+SIMULATION = LINUX / "simulation.sh"
+
+# `ip -br link` lists $LINKS; `addr show dev X` reports a 169.254 address for
+# each name in $APIPA_IF (a management NIC with no DHCP lease).
+IP_LINK_STUB = """#!/bin/bash
+echo "ip $*" >> "$CALLS"
+case "$*" in
+  *"-br link"*) printf '%s\\n' "$LINKS" ;;
+  *"addr show"*)
+    for n in $APIPA_IF; do
+      [[ "$*" == *"dev $n"* ]] && echo "    inet 169.254.1.2/16 scope link"
+    done ;;
+esac
+exit 0
+"""
+
+BOTH = [("wlan0", "wireless"), ("eth0", "wired")]
+
+
+def _dhcp_fail(tmp_path, args=(), *, links, apipa=(), hint=None):
+    """Run the real dhcp_fail.sh in a sandbox; return (result, call log, debug log).
+
+    links are (name, "wired" | "wireless") pairs written as sysfs entries, so the
+    real shared classifier decides the media. apipa names interfaces with a
+    169.254 address. hint is the USB hint file text, or None for no hint.
+    """
+    scripts = tmp_path / "scripts"
+    net = tmp_path / "net"
+    bindir = tmp_path / "bin"
+    for d in (scripts, net, bindir):
+        d.mkdir()
+    shutil.copy(LINUX / "common.sh", scripts / "common.sh")
+    (scripts / "ini-parser.sh").write_text("process_ini_file() { :; }\nget_value() { :; }\n")
+    for name, media in links:
+        iface_dir = net / name
+        iface_dir.mkdir()
+        (iface_dir / "address").write_text("02:11:22:33:44:55\n")
+        if media == "wireless":
+            (iface_dir / "phy80211").mkdir()
+        else:
+            (iface_dir / "device").mkdir()
+            (iface_dir / "type").write_text("1\n")
+    stubs = {"ip": IP_LINK_STUB, "nmcli": LOG_ONLY_STUB, "python3": LOG_ONLY_STUB,
+             "sleep": LOG_ONLY_STUB}
+    for name, text in stubs.items():
+        path = bindir / name
+        path.write_text(text)
+        path.chmod(0o755)
+    text = (DHCP_FAIL.read_text()
+            .replace("/usr/local/scripts/", f"{scripts}/")
+            .replace("/sys/class/net/", f"{net}/"))
+    script = tmp_path / "dhcp_fail.sh"
+    script.write_text(text)
+    hint_path = tmp_path / "usb-phy-override.conf"
+    if hint is not None:
+        hint_path.write_text(hint)
+    calls = tmp_path / "calls.log"
+    calls.write_text("")
+    env = {
+        "PATH": f"{bindir}:/usr/bin:/bin",
+        "CALLS": str(calls),
+        "LOG_FILE": str(scripts / "sim.log"),
+        "LINKS": "\n".join(f"{name} UP" for name, _ in links),
+        "APIPA_IF": " ".join(apipa),
+        "_CS_SYS_CLASS_NET": str(net),
+        "_CS_PHY_OVERRIDE_FILE": str(hint_path),
+    }
+    result = subprocess.run(["bash", str(script), *args], env=env,
+                            capture_output=True, text=True, timeout=60)
+    debug_log = scripts / "debug-dhcp-fail.log"
+    debug = debug_log.read_text() if debug_log.exists() else ""
+    return result, calls.read_text(), debug
+
+
+def _iface(debug):
+    """Return the interface the child chose, or None if it never started."""
+    match = re.search(r"dhcp_fail start: iface=(\S+)", debug)
+    return match.group(1) if match else None
+
+
+@pytest.mark.parametrize("phy,iface", [("ethernet", "eth0"), ("wireless", "wlan0")])
+def test_dhcp_fail_explicit_phy_picks_that_media_when_both_present(tmp_path, phy, iface):
+    """Dual-adapter box: --phy picks the parent's media, not the radio by default."""
+    result, calls, debug = _dhcp_fail(tmp_path, [f"--phy={phy}"], links=BOTH)
+    assert result.returncode == 0, result.stderr + debug
+    assert _iface(debug) == iface
+    lines = [line for line in calls.splitlines() if "dhcp_fire.py" in line]
+    assert lines and all(f"dhcp_fire.py --iface {iface} " in line for line in lines), calls
+
+
+@pytest.mark.parametrize("phy,links,apipa", [
+    ("ethernet", [("wlan0", "wireless")], ()),   # no wired NIC at all
+    ("wireless", [("eth0", "wired")], ()),       # no radio at all
+    ("ethernet", BOTH, ("eth0",)),               # the only wired NIC is management
+], ids=["no-wire", "no-radio", "wire-is-management"])
+def test_dhcp_fail_missing_requested_media_does_not_fall_back(tmp_path, phy, links, apipa):
+    """A requested PHY with no matching adapter exits 1: no other media, no management NIC, no traffic."""
+    result, calls, debug = _dhcp_fail(tmp_path, [f"--phy={phy}"], links=links, apipa=apipa)
+    assert result.returncode == 1
+    assert _iface(debug) is None
+    assert "no usable iface" in debug
+    assert "dhcp_fire.py" not in calls
+
+
+@pytest.mark.parametrize("phy", ["bogus", "unknown"])
+def test_dhcp_fail_unknown_requested_phy_fails_closed(tmp_path, phy):
+    """An unknown PHY never reaches MAC lookup or discover traffic, even with both media present."""
+    result, calls, debug = _dhcp_fail(tmp_path, [f"--phy={phy}"], links=BOTH)
+    assert result.returncode == 1
+    assert "unresolved PHY" in debug
+    assert _iface(debug) is None
+    assert "dhcp_fire.py" not in calls
+
+
+def test_dhcp_fail_invalid_usb_hint_fails_closed(tmp_path):
+    """A malformed USB hint with no supplied PHY exits 1 before any traffic."""
+    result, calls, debug = _dhcp_fail(tmp_path, [], links=BOTH, hint="sim_phy=other\n")
+    assert result.returncode == 1
+    assert "unresolved PHY" in debug
+    assert "dhcp_fire.py" not in calls
+
+
+@pytest.mark.parametrize("phy,hint,iface", [
+    ("wireless", "sim_phy=wired\n", "eth0"),
+    ("ethernet", "sim_phy=wireless\n", "wlan0"),
+], ids=["wired-hint-beats-wireless", "wireless-hint-beats-ethernet"])
+def test_dhcp_fail_usb_hint_wins_over_contrary_supplied_phy(tmp_path, phy, hint, iface):
+    """A valid USB hint is authoritative: the real resolver overrides a contrary --phy."""
+    result, calls, debug = _dhcp_fail(tmp_path, [f"--phy={phy}"], links=BOTH, hint=hint)
+    assert result.returncode == 0, result.stderr + debug
+    assert _iface(debug) == iface
+
+
+def test_dhcp_fail_standalone_without_phy_or_hint_is_wifi_first(tmp_path):
+    """Legacy standalone run (no PHY, no hint) still prefers the radio when both exist."""
+    result, calls, debug = _dhcp_fail(tmp_path, [], links=BOTH)
+    assert result.returncode == 0, result.stderr + debug
+    assert _iface(debug) == "wlan0"
+
+
+def test_dhcp_fail_standalone_wired_only_uses_the_wired_nic(tmp_path):
+    """Legacy standalone run on a wired-only box falls through to the wired NIC."""
+    result, calls, debug = _dhcp_fail(tmp_path, [], links=[("eth0", "wired")])
+    assert result.returncode == 0, result.stderr + debug
+    assert _iface(debug) == "eth0"
+
+
+# Parent wiring: run the real run_simulation() with nohup stubbed, so the test
+# records the exact argv the child is launched with.
+LOG_ONLY_NOHUP = """#!/bin/bash
+for a in "$@"; do echo "arg:$a" >> "$CALLS"; done
+exit 0
+"""
+
+
+def _run_simulation_source():
+    """Return the text of the run_simulation() function in simulation.sh."""
+    match = re.search(r"^run_simulation\(\) \{\n.*?^\}", SIMULATION.read_text(), re.S | re.M)
+    assert match, "run_simulation() not found"
+    return match.group(0)
+
+
+@pytest.mark.parametrize("sim_phy_line,expected", [
+    ('sim_phy="ethernet"\n', "arg:--phy=ethernet"),
+    ("", "arg:--phy=unknown"),
+], ids=["resolved-ethernet", "unresolved-defaults-unknown"])
+def test_parent_launches_dhcp_fail_with_its_resolved_phy(tmp_path, sim_phy_line, expected):
+    """simulation.sh starts dhcp_fail.sh with the parent's PHY as one quoted argument."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "dhcp_fail.sh").write_text("")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name, text in {"nohup": LOG_ONLY_NOHUP, "pgrep": "#!/bin/bash\nexit 1\n"}.items():
+        path = bindir / name
+        path.write_text(text)
+        path.chmod(0o755)
+    calls = tmp_path / "calls.log"
+    calls.write_text("")
+    fn = _run_simulation_source().replace("/usr/local/scripts/", f"{scripts}/")
+    body = sim_phy_line + fn + "\n_rsleep() { :; }\nrun_simulation dhcp_fail.sh 1\nwait\n"
+    result = subprocess.run(
+        ["bash", "-c", body],
+        env={"PATH": f"{bindir}:/usr/bin:/bin", "CALLS": str(calls)},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert expected in calls.read_text().splitlines(), calls.read_text()
