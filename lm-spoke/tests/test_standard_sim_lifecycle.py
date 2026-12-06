@@ -837,6 +837,20 @@ def test_windows_launcher_starts_nothing_when_not_ready(tmp_path, ready, started
     assert bool(out["events"]) is (not ready)
 
 
+@pytest.mark.parametrize("ready", [True, False])
+def test_windows_offline_window_requires_matching_hardware(tmp_path, ready):
+    """The foreground offline dispatcher cannot bypass transport readiness."""
+    source = (WINDOWS / "simulation.ps1").read_text()
+    dispatch = re.search(
+        r"^    if \(\$script:client_offline.*?^    \}", source, re.M | re.S,
+    ).group(0).replace("& 'C:\\Scripts\\client_offline.ps1' $script:sim_phy", "$script:started++")
+    body = (f"$script:ready = ${str(ready).lower()}\n"
+            "$script:client_offline = 'on'; $script:kill_switch = 'off'\n"
+            + dispatch + "\n" + _out({"started": "$script:started"}))
+    out = _pwsh(tmp_path, _ps_source(FULL_SNAPSHOT, body))
+    assert out["started"] == int(ready)
+
+
 def test_windows_not_ready_status_stops_workers_before_posting(tmp_path):
     """Send-Status with no transport stops the standard trees, then posts ready=false with no actives."""
     body = """

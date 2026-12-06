@@ -136,7 +136,9 @@ def test_failed_disable_does_not_sleep_or_restore(tmp_path):
     assert not (tmp_path / "sleeps").exists()
 
 
-def test_usr1_interrupts_child_and_restores_before_return(tmp_path):
+@pytest.mark.parametrize("transport_ready", [True, False])
+def test_usr1_interrupts_child_and_restores_before_return(tmp_path, transport_ready):
+    """Only ready hardware starts a window; USR1 waits for its restoration."""
     child = make_script(tmp_path)
     orchestrator = (LINUX / "simulation.sh").read_text()
     trap_line = next(line for line in orchestrator.splitlines() if line.startswith("trap '") and line.endswith(" USR1"))
@@ -146,10 +148,17 @@ def test_usr1_interrupts_child_and_restores_before_return(tmp_path):
     harness = tmp_path / "orchestrator.sh"
     harness.write_text('_sim_reload=0; _offline_pid=""; _sleep_pid=""\n'
                        'client_offline=on; kill_switch=off; sim_phy=wireless\n'
-                       'pgrep() { return 1; }\n' + trap_line + '\n' + dispatch)
+                       'pgrep() { return 1; }\n'
+                       f'sim_transport_available() {{ return {0 if transport_ready else 1}; }}\n'
+                       + trap_line + '\n' + dispatch)
     proc = subprocess.Popen(["bash", str(harness)], env=env_for(tmp_path, TEST_REAL_SLEEP="1"),
                             start_new_session=True)
     try:
+        if not transport_ready:
+            assert proc.wait(timeout=5) == 0
+            assert not (tmp_path / "actions").exists()
+            assert not (tmp_path / "sleeps").exists()
+            return
         deadline = time.monotonic() + 5
         while not (tmp_path / "sleeps").exists():
             assert proc.poll() is None
