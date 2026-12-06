@@ -42,7 +42,7 @@ class Client(BaseModel):
     # Recent error messages reported by the client.
     errors: List[str] = Field(default_factory=list)
     # Self-reported physical adapter inventory: [{name, mac, media_type, is_default_route}].
-    # media_type is "wired" | "wireless" | "other". Empty until the client's first
+    # media_type is "wired" | "wireless" | "unknown" | "other". Empty until the client's first
     # heartbeat lands (or on old clients that predate this field).
     # Network adapters the client reported (see the comment above).
     adapters: List[Dict[str, Any]] = Field(default_factory=list)

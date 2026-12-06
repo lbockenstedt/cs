@@ -293,8 +293,10 @@ def test_inventory_uses_the_shared_classifier_not_the_name(tmp_path):
     """Get-AdapterInventory reports media from metadata: a misleading name does not decide it."""
     body = _emit("inv = ((@(Get-AdapterInventory)) | ForEach-Object { \"$($_.name)=$($_.media_type)\" }) -join ';'")
     out = _run(tmp_path, body,
-               adapters=[_adapter("Ethernet 3", 4, **WIFI), _adapter("Wi-Fi Helper", 5, **ETH)])
-    assert out["inv"] == "Ethernet 3=wireless;Wi-Fi Helper=wired"
+               adapters=[_adapter("Ethernet 3", 4, **WIFI), _adapter("Wi-Fi Helper", 5, **ETH),
+                         _adapter("Unidentified", 6, media="Unknown", phy="Unknown", ndis=0),
+                         _adapter("Virtual", 7, virtual=True, **ETH)])
+    assert out["inv"] == "Ethernet 3=wireless;Wi-Fi Helper=wired;Unidentified=unknown;Virtual=other"
 
 
 @pytest.mark.parametrize("route_idx,ip,expected", [

@@ -73,6 +73,7 @@ function Get-AdapterInventory {
         $media = switch (Get-AdapterMediaType -Adapter $adapter) {
             'wireless' { 'wireless' }
             'ethernet' { 'wired' }
+            'unknown' { 'unknown' }
             default { 'other' }
         }
         $isDefault = $false
