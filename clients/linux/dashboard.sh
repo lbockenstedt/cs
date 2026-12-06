@@ -156,17 +156,33 @@ get_api_status() {
 # instantly, eliminating all visible blocking pauses on refresh.
 # Also sends the heartbeat POST from here so it never blocks rendering.
 #------------------------------------------------------------
+
+# Select the dashboard adapter from sim_phy (wireless → wlan, ethernet → eth)
+# and classify it. Reports the selected hardware even without a route/lease and
+# excludes management NICs via the existing selectors.
+detect_dashboard_phy() {
+  local wladapter="" eadapter=""
+  dashboard_adapter=""
+  phy_type="unknown"
+  case "${sim_phy:-}" in
+    wireless) detect_wlan_adapter; dashboard_adapter="$wladapter" ;;
+    ethernet) detect_eth_adapter; dashboard_adapter="$eadapter" ;;
+  esac
+  [[ -n "$dashboard_adapter" ]] || return 0
+  detect_phy_type "$dashboard_adapter"
+}
+
 run_cache_worker() {
   mkdir -p "$CACHE_DIR"
   while true; do
     # Re-read config so the heartbeat's active_sims + the API-health gate track
     # a freshly-pushed simulation.conf instead of the launch-time snapshot.
     refresh_config
-    # Detect the ACTIVE phy type dynamically (default-route iface → wireless
-    # standard / ethernet), NOT from simulation.conf's sim_phy. Cheap kernel/
-    # netlink queries (ip route + iw dev link) — no network I/O — so safe here.
-    detect_phy_type
+    # Report the selected hardware even without a route/lease and exclude
+    # management NICs via the existing selectors.
+    detect_dashboard_phy
     echo "$phy_type" > "$CACHE_DIR/phy_type"
+    echo "$dashboard_adapter" > "$CACHE_DIR/adapter"
     # ---- WiFi association state + SSID ---------------------------------------
     # State comes from the DEVICE, not from the scan list. `nmcli dev wifi` is a
     # list of APs the radio can SEE, with the joined one flagged active — so
@@ -351,7 +367,9 @@ get_wifi_status() {
 }
 #------------------------------------------------------------
 # Helper: active PHY type — detected dynamically by the cache worker (not read
-# from simulation.conf). Empty until the first worker tick → "…".
+# from simulation.conf). Reports the selected-interface PHY (wireless/ethernet
+# for the sim_phy target) even without a route/lease, or "unknown" when no
+# matching adapter exists. Empty until the first worker tick → "…".
 #------------------------------------------------------------
 get_phy_type() {
   local p
@@ -519,8 +537,6 @@ while true; do
   # simulation.conf (engine-pushed [username] overrides land immediately,
   # e.g. ssidpw_fail=on) instead of the launch-time snapshot.
   refresh_config
-  # Re-detect the WiFi adapter each refresh.
-  detect_wlan_adapter
   # Global kill switch comes from kill_switch.txt, synced from the GitHub repo by update.sh.
   # To kill all simulations globally, set linux/kill_switch.txt = "on" in the repo.
   gkill=$(cat /usr/local/scripts/kill_switch.txt 2>/dev/null || echo "off")
@@ -533,9 +549,10 @@ while true; do
   printf "  %sPHY:%s     %-22s  %sLoad:%s   %s%%\n" "$BOLD" "$RST" "$(get_phy_type)" "$BOLD" "$RST" "$sim_load"
   # Adapter (left col, under PHY) + Version (right col, under Load) — folds the
   # two former standalone lines into one 2-col row so the top block is a tidy
-  # 3-row × 2-col table (whitespace win). "-" placeholder when no wlan adapter;
-  # Version (the per-box deploy indicator) always shows.
-  _adp="${wladapter:--}"
+  # 3-row × 2-col table (whitespace win). "-" placeholder when no matching
+  # simulation adapter; Version (the per-box deploy indicator) always shows.
+  _adp=$(cat "$CACHE_DIR/adapter" 2>/dev/null)
+  _adp="${_adp:--}"
   printf "  %sAdapter:%s %-22s  %sVersion:%s %s · deploy %s\n" "$BOLD" "$RST" "$_adp" "$BOLD" "$RST" "$simsh_ver" "$deploy_ver"
   printf "  %sDNS sim:%s fail v%-6s          latency v%s\n" "$BOLD" "$RST" "$dnsf_ver" "$dnsl_ver"
   if [[ -n "$dns_ceiling" ]]; then

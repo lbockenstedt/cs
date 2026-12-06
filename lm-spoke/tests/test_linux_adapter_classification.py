@@ -8,6 +8,7 @@ synthetic sysfs tree (via _CS_SYS_CLASS_NET), so nothing touches the host networ
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -403,3 +404,113 @@ def test_transport_check_keeps_caller_globals_unchanged(host):
     out = host.run('sim_phy=wireless; wladapter=keep-radio; eadapter=keep-wire; '
                    'sim_transport_available; printf "rc=%s w=%s e=%s" "$?" "$wladapter" "$eadapter"')
     assert out == "rc=0 w=keep-radio e=keep-wire"
+
+
+# --- Dashboard adapter classification (detect_dashboard_phy) ------------------
+
+DASHBOARD = REPO / "clients" / "linux" / "dashboard.sh"
+
+
+def _function(path, name):
+    """Return one bash function's source from a script, without running the script.
+
+    dashboard.sh runs its display loop when sourced, so tests extract definitions.
+    """
+    text = path.read_text()
+    return re.search(rf"^{name}\(\) \{{\n.*?^\}}", text, re.M | re.S).group(0)
+
+
+def _dashboard(host, sim_phy_val):
+    """Run the real detect_dashboard_phy for sim_phy; return "adapter|phy_type"."""
+    body = (f'{_function(DASHBOARD, "detect_dashboard_phy")}\n'
+            f'sim_phy="{sim_phy_val}"\n'
+            'detect_dashboard_phy\n'
+            'printf "%s|%s" "$dashboard_adapter" "$phy_type"')
+    return host.run(body)
+
+
+def test_dashboard_wired_apipa_mgmt_first_selects_addressless_usb(host):
+    """Wired sim: APIPA management NIC is listed first, then a USB NIC with no address.
+    The USB NIC is selected with no default route, and also with a management default route."""
+    host.nic("eth0")
+    host.link("eth0")
+    host.addr("eth0", "169.253.1.1/16")
+    host.nic("enx001122334455")
+    host.link("enx001122334455")
+    assert _dashboard(host, "ethernet") == "enx001122334455|ethernet"
+    host.default("eth0", "169.253.1.1/16")
+    assert _dashboard(host, "ethernet") == "enx001122334455|ethernet"
+
+
+def test_dashboard_wired_sim_without_usb_never_falls_back_to_wifi(host):
+    """Wired sim with a management NIC and a connected WiFi default route, but no USB:
+    nothing is selected and WiFi is not used as a fallback."""
+    host.nic("eth0")
+    host.link("eth0")
+    host.addr("eth0", "169.253.1.1/16")
+    host.nic("wlp3s0", wireless=True, phy80211=True)
+    host.link("wlp3s0")
+    host.default("wlp3s0")
+    assert _dashboard(host, "ethernet") == "|unknown"
+
+
+def test_dashboard_wireless_sim_reports_802_11ax_for_he_radio(host):
+    """Wireless sim with USB wired plus a radio whose link negotiated HE-MCS: radio|802.11ax."""
+    host.nic("enx001122334455")
+    host.link("enx001122334455")
+    host.nic("wlp3s0", wireless=True, phy80211=True)
+    host.link("wlp3s0")
+    host.iw_tx("wlp3s0", "1200.0 MBit/s HE-MCS 11 80MHz HE-NSS 2")
+    assert _dashboard(host, "wireless") == "wlp3s0|802.11ax"
+
+
+def test_dashboard_unknown_sim_phy_is_unknown_even_with_hardware(host):
+    """An unknown sim_phy selects nothing, even with wired and WiFi hardware present."""
+    host.nic("eth0")
+    host.link("eth0")
+    host.nic("wlp3s0", wireless=True, phy80211=True)
+    host.link("wlp3s0")
+    assert _dashboard(host, "unknown") == "|unknown"
+
+
+def test_dashboard_switch_wired_to_missing_wireless_resets_globals(host):
+    """One shell: wired selects eth0, then wireless with no radio must not keep eth0 or its phy."""
+    host.nic("eth0")
+    host.link("eth0")
+    body = (f'{_function(DASHBOARD, "detect_dashboard_phy")}\n'
+            'sim_phy=ethernet\ndetect_dashboard_phy\n'
+            'printf "%s|%s;" "$dashboard_adapter" "$phy_type"\n'
+            'sim_phy=wireless\ndetect_dashboard_phy\n'
+            'printf "%s|%s" "$dashboard_adapter" "$phy_type"')
+    assert host.run(body) == "eth0|ethernet;|unknown"
+
+
+def test_explicit_usb_interface_without_route_or_address_is_ethernet(host):
+    """detect_phy_type with an explicit interface classifies it without a route or address.
+    The no-argument default-route guard is covered by the existing tests above."""
+    host.nic("enx001122334455")
+    host.link("enx001122334455")
+    assert host.run('detect_phy_type enx001122334455; printf "%s" "$phy_type"') == "ethernet"
+
+
+def test_cache_worker_tick_feeds_dashboard_header(host):
+    """One real worker tick writes phy_type and adapter; the real header prints them back."""
+    host.nic("enx001122334455")
+    host.link("enx001122334455")
+    hint = host.fake.parent / "usb-phy.conf"
+    hint.write_text("sim_phy=wired\n")
+    text = DASHBOARD.read_text()
+    worker = text[text.index("run_cache_worker() {"):text.index("    # ---- WiFi association state")]
+    worker += "    break\n  done\n}\n"
+    header = text[text.index('  printf "  %sSite:%s'):text.index("\n", text.index("Adapter:%s")) + 1]
+    body = (f'CACHE_DIR="{host.fake.parent / "cache"}"; BOLD=""; RST=""; CYN=""\n'
+            'wsite=lab; simulation_id=7; sim_load=0; simsh_ver=1; deploy_ver=2\n'
+            f'_CS_PHY_OVERRIDE_FILE="{hint}"\n'
+            'refresh_config() { sim_phy=wireless; resolve_sim_phy; }\n'
+            f'{_function(DASHBOARD, "detect_dashboard_phy")}\n'
+            f'{_function(DASHBOARD, "get_phy_type")}\n'
+            f'{worker}run_cache_worker\n'
+            f'{header}')
+    out = host.run(body)
+    assert re.search(r"PHY:\s+ethernet\b", out), out
+    assert re.search(r"Adapter:\s+enx001122334455\b", out), out
