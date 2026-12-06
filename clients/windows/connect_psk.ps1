@@ -67,6 +67,7 @@ function Connect-WifiPsk {
         [int]$ScanCap = 0,
         [bool]$Track = $true
     )
+    if (-not (Test-WifiAllowed)) { return $false }
 
     # Route by the SSID's auth type (Get-SimSsidAuth, network_common.ps1):
     # 802.1X goes to connect_1x.ps1, open goes to connect_open.ps1. PSK and MPSK
@@ -138,6 +139,7 @@ function Connect-WifiPsk {
 # connect_wifi_fail.
 function Connect-WifiPskFail {
     param([int]$CapSeconds = 5)
+    if (-not (Test-WifiAllowed)) { return $false }
 
     $targetSsid = Get-SimTargetSsid
     if ([string]::IsNullOrWhiteSpace($targetSsid)) { return }

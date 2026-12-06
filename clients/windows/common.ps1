@@ -104,17 +104,207 @@ function Get-SimBucket {
 # NIC. Get-PhyType classifies the interface that owns the DEFAULT ROUTE (the real
 # uplink) — mirrors common.sh detect_phy_type: wireless→negotiated 802.11 std,
 # ethernet→"ethernet", never guess "ethernet" for a gateway-less/APIPA NIC.
+# Get-AdapterMediaType — the ONE Wi-Fi / wired / other classifier for the sim.
+# It reads hardware metadata only (MediaType, PhysicalMediaType, NdisPhysicalMedium,
+# Virtual, HardwareInterface). It never uses a vendor list or the interface name, so
+# an adapter called "Ethernet 3" that is really native 802.11 is still wireless, and
+# a "Wi-Fi" named wired NIC is still wired. Returns 'wireless', 'ethernet', 'other'
+# (positively virtual, cellular or non-network) or 'unknown' (no positive evidence).
+function Get-AdapterMediaType {
+    param($Adapter)
+    if ($null -eq $Adapter) { return 'unknown' }
+    $media = "$($Adapter.MediaType) $($Adapter.PhysicalMediaType)"
+    $ndis = [int]$Adapter.NdisPhysicalMedium
+    # Positively virtual, cellular and non-network media come first: such a NIC is
+    # never a Wi-Fi or wired target, whatever its media string says.
+    if ($Adapter.Virtual -eq $true -or $Adapter.HardwareInterface -eq $false -or
+        $media -match 'WWAN|Wireless WAN|Cellular|Mobile Broadband|Tunnel|Loopback' -or $ndis -eq 7) {
+        return 'other'
+    }
+    # Metadata spellings: dotted ('802.11', 'Native 802.11') and underscore ('Native802_11',
+    # '802_3'). NDIS 9 = Native802_11, 1 = WirelessLan; NDIS 14 = 802_3. Numeric NDIS
+    # applies when the string is absent.
+    if ($media -match '802[._]11' -or $ndis -in @(1, 9)) { return 'wireless' }
+    if ($media -match '802[._]3(?![0-9])' -or $ndis -eq 14) { return 'ethernet' }
+    return 'unknown'
+}
+
+# Test-ApipaAdapter — does this adapter hold a link-local 169.253/169.254 IPv4 address?
+function Test-ApipaAdapter {
+    param($Adapter)
+    $ips = Get-NetIPAddress -InterfaceIndex $Adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+    return [bool]($ips | Where-Object { $_.IPAddress -match '^169\.25[34]\.' })
+}
+
+# Select-SimAdapter — deterministic single target of one media type: Up first, then
+# Disconnected, then the rest, ties broken by name. -SkipApipa excludes management NICs
+# (169.253/169.254 address) REGARDLESS of status, so a disabled management NIC never
+# becomes the sim target. Ordinary Down/Disconnected NICs stay eligible for recovery.
+function Select-SimAdapter {
+    param([string]$Media, [switch]$SkipApipa)
+    Get-NetAdapter -ErrorAction SilentlyContinue |
+        Where-Object { (Get-AdapterMediaType -Adapter $_) -eq $Media } |
+        Where-Object { -not ($SkipApipa -and (Test-ManagementAdapter -Adapter $_)) } |
+        Sort-Object @{ Expression = { if ($_.Status -eq 'Up') { 0 } elseif ($_.Status -eq 'Disconnected') { 1 } else { 2 } } }, Name |
+        Select-Object -First 1
+}
+
 function Get-WlanAdapter {
-    $a = Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
-         Where-Object { $_.Status -ne 'Disabled' -and ($_.InterfaceDescription -match 'Wi-?Fi|Wireless|802\.11|WLAN' -or $_.Name -match 'Wi-?Fi|Wireless|WLAN') } |
-         Select-Object -First 1
+    $a = Select-SimAdapter -Media 'wireless'
     if ($a) { $a.Name } else { '' }
 }
 function Get-EthAdapter {
-    $a = Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
-         Where-Object { $_.Status -ne 'Disabled' -and ($_.InterfaceDescription -match 'Ethernet|GBE|Realtek|Intel.*(I2|I3|82|Ethernet)' -and $_.InterfaceDescription -notmatch 'Wi-?Fi|Wireless|802\.11') } |
-         Select-Object -First 1
+    $a = Select-SimAdapter -Media 'ethernet' -SkipApipa
     if ($a) { $a.Name } else { '' }
+}
+
+# Test-SimAdapterEnableAllowed — startup brings adapters online, but a wired or unknown
+# client must not enable a Wi-Fi radio. Management NICs are always enabled.
+function Test-SimAdapterEnableAllowed {
+    param($Adapter, [string]$Phy)
+    if (Test-ManagementAdapter -Adapter $Adapter) { return $true }
+    if ((Get-AdapterMediaType -Adapter $Adapter) -eq 'wireless' -and $Phy -cne 'wireless') { return $false }
+    return $true
+}
+
+# Test-ManagementAdapter — an adapter holding a 169.253/169.254 address is a known
+# management NIC: never the sim target, never disabled by the sim. This is the address
+# test, NOT the default-route NIC, because a wired default route is often the uplink.
+function Test-ManagementAdapter {
+    param($Adapter)
+    if ($null -eq $Adapter) { return $false }
+    return ((Get-AdapterMediaType -Adapter $Adapter) -eq 'ethernet' -and (Test-ApipaAdapter -Adapter $Adapter))
+}
+
+# Test-SimTransportAvailable — presence-only readiness for the current sim_phy, the same
+# rule as the Linux sim_transport_available helper. wireless needs a non-empty
+# Get-WlanAdapter, ethernet a non-empty Get-EthAdapter; any other phy (unknown or
+# invalid) is unavailable. It reads $script:sim_phy and changes no state: the selectors
+# return names only. No carrier, DHCP, gateway, route or enabled-state checks.
+function Test-SimTransportAvailable {
+    switch ($script:sim_phy) {
+        'wireless' { return [bool](Get-WlanAdapter) }
+        'ethernet' { return [bool](Get-EthAdapter) }
+        default { return $false }
+    }
+}
+# Standard sim scripts that Run-Simulation launches. Discovery and stop match the exact
+# full path of each one (the invoke token below), never a substring of a command line.
+# www_traffic is included because Run-Simulation launches it too.
+$script:StandardSimScripts = @(
+    'dns_fail.ps1','dns_latency.ps1','dhcp_fail.ps1','collab.ps1','iperf.ps1','download.ps1',
+    'ping_test.ps1','www_traffic.ps1','www_discover.ps1','rogue_dns.ps1','rogue_dns_burst.ps1'
+)
+
+# Return the exact command-line fragment Run-Simulation writes for one script:
+# ". '<full path>'", with single quotes in the path doubled.
+function Get-StandardSimInvokeToken {
+    param([string]$ScriptRoot, [string]$ScriptName)
+    $path = Join-Path $ScriptRoot $ScriptName
+    return ". '" + ($path -replace "'", "''") + "'"
+}
+
+# True when the command line really INVOKES the token, the way Run-Simulation writes it:
+# the token starts the -Command text or follows "; ", and ends the line, a ";" or the
+# " -Phy" argument. A token that is merely quoted or logged inside other text (for
+# example after a quote or an echo) does not match. Literal, case-insensitive.
+function Test-StandardSimInvocation {
+    param([string]$CommandLine, [string]$Token)
+    $pattern = '(?:\s-Command\s+|;\s+)' + [regex]::Escape($Token) + '(?:$|\s+-Phy\s|;)'
+    return [regex]::IsMatch($CommandLine, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+}
+
+# Return the standard sim worker roots and their process tree, from ONE Win32_Process
+# snapshot. A root is a powershell.exe/pwsh.exe whose command line contains the exact
+# invoke token. The tree is the roots' descendants by ParentProcessId. A child that
+# is created before its parent is skipped, because that means the parent PID was
+# reused. This shell and its ancestors are never returned. OnlyScript limits the roots
+# to one script name.
+function Get-StandardSimTree {
+    param([string]$ScriptRoot, [string]$OnlyScript = '')
+    $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    $names = if ($OnlyScript) { @($OnlyScript) } else { @($script:StandardSimScripts) }
+    $tokens = @($names | ForEach-Object { Get-StandardSimInvokeToken -ScriptRoot $ScriptRoot -ScriptName $_ })
+    $byId = @{}
+    foreach ($p in $procs) { $byId[[int]$p.ProcessId] = $p }
+    # Protect this shell and its ancestors, so the orchestrator is never a target.
+    $protected = @{}
+    $cur = [int]$PID
+    while ($cur -and $byId.ContainsKey($cur) -and -not $protected.ContainsKey($cur)) {
+        $protected[$cur] = $true
+        $cur = [int]$byId[$cur].ParentProcessId
+    }
+    $roots = @()
+    foreach ($p in $procs) {
+        if ($p.Name -notin @('powershell.exe', 'pwsh.exe')) { continue }
+        if ($protected.ContainsKey([int]$p.ProcessId) -or -not $p.CommandLine) { continue }
+        foreach ($token in $tokens) {
+            if (Test-StandardSimInvocation -CommandLine $p.CommandLine -Token $token) { $roots += $p; break }
+        }
+    }
+    # Breadth-first descendants by ParentProcessId, with the PID-reuse guard.
+    $tree = @{}
+    $queue = New-Object System.Collections.Queue
+    foreach ($r in $roots) { $tree[[int]$r.ProcessId] = $r; $queue.Enqueue($r) }
+    while ($queue.Count -gt 0) {
+        $parent = $queue.Dequeue()
+        foreach ($c in $procs) {
+            $cid = [int]$c.ProcessId
+            if ([int]$c.ParentProcessId -ne [int]$parent.ProcessId -or $tree.ContainsKey($cid) -or $protected.ContainsKey($cid)) { continue }
+            if ($c.CreationDate -lt $parent.CreationDate) { continue }
+            $tree[$cid] = $c
+            $queue.Enqueue($c)
+        }
+    }
+    return @($tree.Values)
+}
+
+# Stop every standard sim tree by EXPLICIT guarded IDs, deepest first. There is no
+# taskkill /T: it would re-enumerate children and kill a reused-parent-ID process the
+# tree guard excluded. Each kill is preceded by a fresh PID + creation-time check, so a
+# reused PID is never killed. One verify-and-retry pass follows. Returns $true when
+# nothing remains, otherwise logs the survivors (or the error) and returns $false. It
+# never throws: a status report must still publish.
+function Stop-StandardSims {
+    param([string]$ScriptRoot)
+    try {
+        $tree = @(Get-StandardSimTree -ScriptRoot $ScriptRoot)
+        if ($tree.Count -eq 0) { return $true }
+        # Depth = how many tree members are above it; deeper members go first.
+        $byId = @{}
+        foreach ($m in $tree) { $byId[[int]$m.ProcessId] = $m }
+        $ordered = @($tree | Sort-Object -Descending {
+            $d = 0; $c = $_
+            while ($byId.ContainsKey([int]$c.ParentProcessId) -and $d -lt 64) { $d++; $c = $byId[[int]$c.ParentProcessId] }
+            $d
+        })
+        for ($attempt = 0; $attempt -lt 2; $attempt++) {
+            foreach ($m in $ordered) {
+                if (@(Get-StandardSimSurvivors -Members @($m)).Count -eq 0) { continue }
+                & taskkill /PID ([int]$m.ProcessId) /F | Out-Null
+            }
+            if (@(Get-StandardSimSurvivors -Members $tree).Count -eq 0) { return $true }
+        }
+        $left = @(Get-StandardSimSurvivors -Members $tree | ForEach-Object { [int]$_.ProcessId })
+        Write-SimLog "standard sims still running after stop: $($left -join ',')"
+        return $false
+    } catch {
+        Write-SimLog "standard sims: stop failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# Return the members that are still running on a fresh snapshot. A match needs the same
+# PID and the same creation time, so a reused PID is not counted.
+function Get-StandardSimSurvivors {
+    param([object[]]$Members)
+    $now = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    $found = @()
+    foreach ($m in $Members) {
+        $hit = $now | Where-Object { [int]$_.ProcessId -eq [int]$m.ProcessId -and $_.CreationDate -eq $m.CreationDate }
+        if ($hit) { $found += $m }
+    }
+    return $found
 }
 function Get-DefaultRouteIfIndex {
     $r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
@@ -127,14 +317,15 @@ function Get-PhyType {
     if ($null -eq $idx) { return 'unknown' }
     # never classify off an APIPA-only (169.254) interface
     $hasReal = Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-               Where-Object { $_.IPAddress -notmatch '^169\.254\.' }
+               Where-Object { $_.IPAddress -notmatch '^169\.25[34]\.' }
     if (-not $hasReal) { return 'unknown' }
     $ad = Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue
     if (-not $ad) { return 'unknown' }
-    if ($ad.InterfaceDescription -match 'Wi-?Fi|Wireless|802\.11|WLAN' -or $ad.Name -match 'Wi-?Fi|Wireless|WLAN') {
-        return (Get-WifiStandard)
-    }
-    return 'ethernet'
+    # Same classifier as Get-WlanAdapter / Get-EthAdapter (metadata, not names).
+    $media = Get-AdapterMediaType -Adapter $ad
+    if ($media -eq 'wireless') { return (Get-WifiStandard) }
+    if ($media -eq 'ethernet') { return 'ethernet' }
+    return 'unknown'
 }
 # Negotiated 802.11 standard from `netsh wlan show interfaces` (Radio type row).
 function Get-WifiStandard {
@@ -194,6 +385,39 @@ function Get-SimOverrides {
         if (-not [string]::IsNullOrEmpty($v)) { $out[$k] = $v }
     }
     $out
+}
+
+# Apply the provisioned USB type last; the legacy file is data, never a script.
+function Get-EffectiveSimPhy {
+    param([string]$Current, [string]$Path = (Join-Path $script:ScriptsRoot 'usb-phy-override.conf'))
+    $script:usb_sim_phy = ''
+    $value = $Current
+    if ([string]::IsNullOrEmpty($value)) { $value = 'wireless' }
+    if (Test-Path -LiteralPath $Path) {
+        $script:usb_sim_phy = 'unknown'
+        try {
+            $raw = [IO.File]::ReadAllText($Path)
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            Write-SimLog '[phy] unreadable USB hint; network actions disabled'
+            return 'unknown'
+        }
+        $match = [regex]::Match($raw, '\Asim_phy=(wired|ethernet|wireless)(?:\r?\n)?\z')
+        if (-not $match.Success) {
+            Write-SimLog '[phy] invalid USB hint; network actions disabled'
+            return 'unknown'
+        }
+        $value = $match.Groups[1].Value
+        $script:usb_sim_phy = if ($value -ceq 'wired') { 'ethernet' } else { $value }
+    }
+    switch -CaseSensitive ($value) {
+        'wired' { return 'ethernet' }
+        'ethernet' { return 'ethernet' }
+        'wireless' { return 'wireless' }
+        default {
+            Write-SimLog '[phy] invalid transport configuration; network actions disabled'
+            return 'unknown'
+        }
+    }
 }
 
 # ── JSON string escaping ─────────────────────────────────────────────────────

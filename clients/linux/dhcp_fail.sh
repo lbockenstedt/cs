@@ -25,14 +25,39 @@ echo "DHCP Fail Script Version $version" | tee "$debug"
 # re-detects the real DHCP server fresh. "100 attempts then restart the sims."
 #------------------------------------------------------------
 VERBOSE=0
-for _a in "$@"; do case "$_a" in --verbose|-v) VERBOSE=1 ;; esac; done
+requested_phy=""
+for _a in "$@"; do
+  case "$_a" in
+    --verbose|-v) VERBOSE=1 ;;
+    --phy=*) requested_phy="${_a#--phy=}" ;;
+  esac
+done
 
 source '/usr/local/scripts/ini-parser.sh'
 process_ini_file '/usr/local/scripts/simulation.conf'
+# Shared classifiers and the strict USB hint resolver (same as simulation.sh).
+source '/usr/local/scripts/common.sh'
 
-# Resolve the active iface — wifi first, then wired (mirror simulation.sh).
-iface=$(ip -br a | grep "wlx\|wlan" | cut -d ' ' -f '1' | head -n1)
-[[ -z "$iface" ]] && iface=$(ip -br a | grep "enp\|eno\|eth0\|ens" | cut -d ' ' -f '1' | head -n1)
+# Resolve the active iface. A PHY from the parent (--phy=) or a USB hint is an
+# explicit intent: use that media only. It never falls back to the other media or
+# to the management NIC, so a missing radio/wire is reported, not replaced. With
+# neither, keep the standalone legacy pick: wifi first, then wired.
+hint_file="${_CS_PHY_OVERRIDE_FILE:-/usr/local/scripts/usb-phy-override.conf}"
+iface=""
+if [[ -n "$requested_phy" || -e "$hint_file" || -L "$hint_file" ]]; then
+  sim_phy="$requested_phy"
+  if ! resolve_sim_phy; then
+    echo "$(date) dhcp_fail: unresolved PHY '$requested_phy' — exiting" | tee -a "$debug" "$log"
+    exit 1
+  fi
+  case "$sim_phy" in
+    ethernet)  detect_eth_adapter;  iface="$eadapter" ;;
+    wireless)  detect_wlan_adapter; iface="$wladapter" ;;
+  esac
+else
+  detect_wlan_adapter; iface="$wladapter"
+  if [[ -z "$iface" ]]; then detect_eth_adapter; iface="$eadapter"; fi
+fi
 if [[ -z "$iface" ]]; then
   echo "$(date) dhcp_fail: no usable iface — exiting" | tee -a "$debug" "$log"
   exit 1

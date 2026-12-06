@@ -168,6 +168,8 @@ while ((Get-Date) -lt $stopAt) {
     if ($bailed) { break }
 }
 
+# Let any lookups still in flight clear before the discoverable worker exits.
+foreach ($p in $inflight) { $p.WaitForExit() }
 if ($bailed) {
     if (-not [string]::IsNullOrEmpty($gw)) { Test-DnsGatewayStable $gw | Out-Null }
     Write-SimLog "$(Get-Date) DNS latency lookups fired: $fired (BAILED on gateway loss — self-throttling next burst)"
