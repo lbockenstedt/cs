@@ -115,10 +115,10 @@ function Get-AdapterMediaType {
     if ($null -eq $Adapter) { return 'unknown' }
     $media = "$($Adapter.MediaType) $($Adapter.PhysicalMediaType)"
     $ndis = [int]$Adapter.NdisPhysicalMedium
-    # Virtual, cellular, explicit-unknown and non-network come first: such a NIC is
+    # Positively virtual, cellular and non-network media come first: such a NIC is
     # never a Wi-Fi or wired target, whatever its media string says.
     if ($Adapter.Virtual -eq $true -or $Adapter.HardwareInterface -eq $false -or
-        $media -match 'WWAN|Wireless WAN|Cellular|Mobile Broadband|Tunnel|Loopback|Unknown' -or $ndis -eq 7) {
+        $media -match 'WWAN|Wireless WAN|Cellular|Mobile Broadband|Tunnel|Loopback' -or $ndis -eq 7) {
         return 'other'
     }
     # Metadata spellings: dotted ('802.11', 'Native 802.11') and underscore ('Native802_11',
