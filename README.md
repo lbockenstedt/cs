@@ -8,6 +8,8 @@ The `cs` spoke module drives synthetic network client simulation, automated test
 
 The Remote USB view shows client/VM-to-dongle ownership through the exact exporter bus and physical card/port. Fleet USB totals are host observations (including imported copies), not unique physical dongles; unknown origins and unverified remote history are explicit. See the canonical [Client-Sim documentation](https://github.com/lbockenstedt/lm/blob/main/docs/cs.md#remote-usb).
 
+The Linux terminal dashboard shows the selected simulation adapter and its hardware PHY, including USB Ethernet before DHCP or a default route. Missing matching hardware remains `unknown` / `-`. Selection retains the existing first-matching-interface rule and excludes wired interfaces carrying `169.253.*`/`169.254.*` addresses; it does not identify arbitrary management NICs or bind to a specific USB device.
+
 **Known Windows cleanup gap:** workers can spawn children after the stop snapshot; those children may remain active even when cleanup reports success and status is inactive. The owner approved this release with remediation deferred until after publication: [cs#316](https://github.com/lbockenstedt/cs/issues/316).
 
 ## Repository layout
