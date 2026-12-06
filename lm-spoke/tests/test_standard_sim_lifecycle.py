@@ -1104,6 +1104,86 @@ Send-Status -Iteration 2
         assert out["events"][-1] == "POST" and len(out["events"]) > 1
 
 
+def test_windows_www_worker_waits_for_its_real_browser_process(tmp_path):
+    """The actual web worker stays discoverable until its real child finishes."""
+    if POWERSHELL is None:
+        pytest.skip("PowerShell is not installed")
+    browser = tmp_path / "firefox-fixture"
+    browser_pid = tmp_path / "browser.pid"
+    release = tmp_path / "release-browser"
+    _shim(browser, f'#!/bin/bash\necho $$ > "{browser_pid}"\n'
+                   f'while [[ ! -e "{release}" ]]; do sleep 0.1; done\n')
+    (tmp_path / "websites.txt").write_text("https://example.invalid\n")
+    worker = tmp_path / "www_traffic.ps1"
+    prefix = f"""
+function Get-Command {{ return [pscustomobject]@{{ Source = '{browser}' }} }}
+# Remove only the Windows-only display option; use the real process launcher/wait.
+function Start-Process {{
+ param($FilePath, $ArgumentList, $WindowStyle, [switch]$Wait)
+ [System.IO.File]::WriteAllText('{tmp_path}/wait-option', [string]$Wait)
+ Microsoft.PowerShell.Management\\Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -Wait:$Wait -ErrorAction Stop
+}}
+"""
+    worker.write_text(prefix + (WINDOWS / "www_traffic.ps1").read_text().replace("C:\\Scripts", str(tmp_path)))
+    with (tmp_path / "browser-worker.log").open("w") as log:
+        proc = subprocess.Popen([POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(worker)],
+                                stdout=log, stderr=log)
+        try:
+            for _ in range(200):
+                if _read_pids(browser_pid):
+                    break
+                time.sleep(0.05)
+            pids = _read_pids(browser_pid)
+            assert pids, (tmp_path / "browser-worker.log").read_text()
+            assert (tmp_path / "wait-option").read_text() == "True"
+            assert proc.poll() is None and _alive(pids[0])
+            release.touch()
+            assert proc.wait(timeout=15) == 0
+            assert not _alive(pids[0])
+        finally:
+            _reap([proc.pid] + _read_pids(browser_pid))
+            proc.wait(timeout=10)
+
+
+def test_windows_www_cleanup_stops_browser_tree_but_not_unrelated_browser(tmp_path):
+    """A retained web worker exposes only its own browser tree to guarded cleanup."""
+    rows = [
+        ("100", "1", "powershell.exe", WWW_CMD, "2026-01-01 10:00:00"),
+        ("101", "100", "firefox.exe", "firefox.exe --headless", "2026-01-01 10:01:00"),
+        ("102", "101", "firefox.exe", "firefox.exe -contentproc", "2026-01-01 10:02:00"),
+        ("103", "1", "firefox.exe", "firefox.exe unrelated", "2026-01-01 10:00:00"),
+    ]
+    body = _out({"result": "(Stop-StandardSims -ScriptRoot 'C:\\Scripts')",
+                 "events": "@($script:events)", "left": "@($script:procs.ProcessId)"})
+    out = _pwsh(tmp_path, _ps_source(rows, body))
+    assert out["result"] is True
+    assert out["events"] == ["kill:102", "kill:101", "kill:100"]
+    assert out["left"] == [103]
+
+
+@pytest.mark.parametrize("name", ["dns_fail.ps1", "dns_latency.ps1"])
+@pytest.mark.parametrize("pending", [False, True])
+def test_windows_dns_worker_drains_owned_lookups_before_exit(tmp_path, name, pending):
+    """Finishing a burst retains ownership until every outstanding query exits."""
+    source = (WINDOWS / name).read_text()
+    # Execute the completion tail without the network/configuration setup.
+    tail = source[source.index("# Let any lookups still in flight"):]
+    prefix = """
+$script:events = @()
+$one = [pscustomobject]@{ Name = 'query-one' }
+$two = [pscustomobject]@{ Name = 'query-two' }
+$unrelated = [pscustomobject]@{ Name = 'unrelated' }
+foreach ($p in @($one, $two, $unrelated)) {
+ $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $script:events += $this.Name }
+}
+$bailed = $false
+$fired = 2
+function Write-SimLog { param($Message) $script:events += 'finished' }
+""" + ("$inflight = @($one, $two)\n" if pending else "$inflight = @()\n")
+    out = _pwsh(tmp_path, prefix + tail + "\n" + _out({"events": "@($script:events)"}))
+    assert out["events"] == (["query-one", "query-two", "finished"] if pending else ["finished"])
+
+
 @pytest.mark.parametrize("running", [False, True], ids=["idle", "dns-running"])
 def test_windows_rogue_recovery_runs_every_pass_unless_the_worker_runs(tmp_path, running):
     """Restore-RogueDnsState calls -RestoreOnly for each idle rogue sim, logs a failure, and spares a running one."""
