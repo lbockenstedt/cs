@@ -13,6 +13,8 @@ HARNESS = r'''
 source "$NETWORK_COMMON"
 source "$SCRIPT"
 LOG_FILE="$TEST_DIR/sim.log"
+sim_phy=wireless
+wladapter=wlan0
 ssidpw='test-secret!-fail'
 _target_ssid() { printf '%s\n' "$TEST_SSID"; }
 cat() { printf '%s\n' '12345678-1234-1234-1234-123456789abc'; }

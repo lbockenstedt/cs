@@ -63,6 +63,8 @@ $overrideSimPhy = get_value $username 'sim_phy'
 if (-not [string]::IsNullOrWhiteSpace($overrideSimPhy)) {
     $sim_phy = $overrideSimPhy
 }
+# Resolve the effective PHY after the username overrides (canonical wireless/ethernet/unknown).
+$sim_phy = Get-EffectiveSimPhy -Current $sim_phy
 
 # Syslog configuration is not applicable on Windows; Event Log is used instead.
 Write-StartupLog "Simulation ID resolved: $simulation_id"
@@ -83,16 +85,14 @@ if ($reboot_schedule -gt 0) {
 }
 
 Write-StartupLog 'Bringing up all interfaces online'
-Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object {
-    Enable-NetAdapter -Name $_.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
-}
+Get-NetAdapter -ErrorAction SilentlyContinue |
+    Where-Object { Test-SimAdapterEnableAllowed -Adapter $_ -Phy $sim_phy } |
+    ForEach-Object {
+        Enable-NetAdapter -Name $_.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+    }
 
-$wladapter = Get-NetAdapter -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -match 'wireless|wlan|wi-fi' -or $_.InterfaceDescription -match 'wireless|wlan|wi-fi|802\.11' } |
-    Select-Object -First 1 -ExpandProperty Name
-$eadapter = Get-NetAdapter -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -match 'ethernet|eth' -or $_.InterfaceDescription -match 'ethernet' } |
-    Select-Object -First 1 -ExpandProperty Name
+$wladapter = Get-WlanAdapter
+$eadapter = Get-EthAdapter
 
 if ($wladapter) {
     Write-StartupLog "WLAN Adapter name $wladapter"

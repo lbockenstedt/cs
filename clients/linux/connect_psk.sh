@@ -30,6 +30,7 @@ version=0.01
 #                    0 = don't (used by the fail-sim/flap paths whose expected
 #                    failures must not pollute the genuine-reconnect ramp).
 connect_wifi() {
+  _wifi_allowed || return 1
   local wait_time="${1:-180}" reset="${2:-}" scan_cap="${3:-}" track="${4:-1}"
 
   # Route by the SSID's auth type (_ssid_auth, network_common.sh): 802.1X goes
@@ -89,7 +90,7 @@ connect_wifi() {
   # it does NOT block for the whole -w window, which is only a silent-AP
   # backstop. Waiting on the bg PID gives us that exit code the moment nmcli
   # finishes. This is load-bearing; see _connect_outcome (network_common.sh).
-  nmcli -w "$wait_time" device wifi connect "$target_ssid" password "$ssidpw" >/dev/null 2>&1 &
+  nmcli -w "$wait_time" device wifi connect "$target_ssid" password "$ssidpw" ifname "$wladapter" >/dev/null 2>&1 &
   if _connect_outcome "$wait_time" $!; then
     if [[ "$track" == "1" ]]; then
       _reconnect_fails=0
@@ -110,6 +111,7 @@ connect_wifi() {
 # PSK-only here — 1X wrong-password uses connect_1x_fail (connect_1x.sh).
 # Windows parity is a separate follow-up (cs#297).
 connect_wifi_fail() {
+  _wifi_allowed || return 1
   local target_ssid attempt_id profile_name profile_uuid status connect_status
   local disable_status=0 enable_status=0 seen_status=0
   target_ssid=$(_target_ssid) || return 1

@@ -188,10 +188,10 @@ while ($true) {
     foreach ($key in @('kill_switch','sim_load','public_repo','repo_location','vh_server','site_based_ssid','iperf_bw','wsite','sim_phy','ssid','ssidpw','dhcp_fail','dns_fail','dns_latency','assoc_fail','port_flap','ping_test','download','iperf','www_traffic','www_discover','rogue_dns','rogue_dns_burst','collab','ssidpw_fail','auth_fail','mac_auth_fail')) {
         Apply-Override -Section $username -Name $key -Config $config
     }
+    # Effective PHY after overrides, the same resolver simulation.ps1 and startup.ps1 use.
+    $config.sim_phy = Get-EffectiveSimPhy -Current $config.sim_phy
 
-    $wifiAdapter = Get-NetAdapter -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match 'wireless|wlan|wi-fi' -or $_.InterfaceDescription -match 'wireless|wlan|wi-fi|802\.11' } |
-        Select-Object -First 1 -ExpandProperty Name
+    $wifiAdapter = Get-WlanAdapter
 
     Clear-Host
     Write-Host '            SIMULATION DASHBOARD (LIVE)              '

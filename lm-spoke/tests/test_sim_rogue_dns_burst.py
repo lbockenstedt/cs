@@ -79,6 +79,38 @@ def test_burst_queries_rogue_server_round_robin_then_restores_dhcp(tmp_path):
         calls.index(next(c for c in calls if c.startswith("connection up")))
 
 
+def _restore_only(tmp_path, env):
+    """Run the redirected burst script in its recovery-only mode."""
+    return subprocess.run(["bash", str(tmp_path / "rogue_dns_burst.sh"), "--restore-only"], env=env,
+                          capture_output=True, text=True, timeout=30)
+
+
+def test_burst_restore_only_rolls_back_static_without_starting_a_burst(tmp_path):
+    """A force-stopped burst's saved static state is restored to DHCP; no window starts."""
+    env = prepare(tmp_path)
+    state = json.loads((tmp_path / STATE_NAME).read_text())
+    state["phase"] = "static"
+    (tmp_path / STATE_NAME).write_text(json.dumps(state))
+    result = _restore_only(tmp_path, env)
+    assert result.returncode == 0, result.stderr
+    assert json.loads((tmp_path / STATE_NAME).read_text())["phase"] == "dhcp"
+    calls = (tmp_path / "calls").read_text()
+    assert "connection up uuid test-uuid ifname wlan0" in calls and "device modify" not in calls
+    assert not (tmp_path / "dig_calls").exists()
+
+
+def test_burst_restore_only_with_dhcp_or_no_state_changes_nothing(tmp_path):
+    """Nothing to roll back: exit 0 with no network call, no burst, and no state written."""
+    env = prepare(tmp_path)
+    before = (tmp_path / STATE_NAME).read_text()
+    assert _restore_only(tmp_path, env).returncode == 0
+    assert (tmp_path / STATE_NAME).read_text() == before
+    (tmp_path / STATE_NAME).unlink()
+    assert _restore_only(tmp_path, env).returncode == 0
+    assert not (tmp_path / STATE_NAME).exists()
+    assert not (tmp_path / "calls").exists() and not (tmp_path / "dig_calls").exists()
+
+
 def test_burst_skipped_without_dig(tmp_path):
     """No dig: log it, still run the browse window and restore DHCP."""
     env = prepare(tmp_path, with_dig=False)

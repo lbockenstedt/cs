@@ -38,6 +38,7 @@ _connect_open_build_profile() {
 #                    Empty -> ramp up from _reconnect_fails.
 #   $4 = track     — 1 (default) = adjust _reconnect_fails; 0 = don't.
 connect_open() {
+  _wifi_allowed || return 1
   local wait_time="${1:-180}" reset="${2:-}" scan_cap="${3:-}" track="${4:-1}"
   local target_ssid
   if ! target_ssid=$(_target_ssid); then
