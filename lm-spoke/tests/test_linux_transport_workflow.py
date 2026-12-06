@@ -1029,6 +1029,7 @@ def test_parent_launches_dhcp_fail_with_its_resolved_phy(tmp_path, sim_phy_line,
     fn = _run_simulation_source()
     # run_simulation uses the shared launch helpers, so source common.sh and stub the gate.
     body = (f'source "{LINUX}/common.sh"\nsim_transport_available() {{ return 0; }}\n'
+            '_proc_snapshot() { return 0; }\n'
             + sim_phy_line + fn + "\n_rsleep() { :; }\nrun_simulation dhcp_fail.sh 1\nwait\n")
     result = subprocess.run(
         ["bash", "-c", body],
