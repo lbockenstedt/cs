@@ -267,13 +267,18 @@ sys.stdout.write(json.dumps(d))' 2>/dev/null)
         [[ "$ssidpw_fail" == "on" ]] && active_sims+=("ssidpw_fail")
         [[ "$auth_fail"   == "on" ]] && active_sims+=("auth_fail")
         [[ "$mac_auth_fail" == "on" ]] && active_sims+=("mac_auth_fail")
-        # An unknown or invalid PHY runs no sim, so claim no active sims. The
-        # configured flags stay in config for diagnostics.
-        if [[ "${sim_phy:-}" == unknown ]]; then active_sims=(); fi
+        # Fresh transport readiness (presence only). An unready transport claims no
+        # active sims; the configured flags stay in config for diagnostics.
+        local transport_ready=false transport_json=false
+        if sim_transport_available; then transport_ready=true; transport_json=true; fi
+        if [[ "$transport_ready" != true ]]; then active_sims=(); fi
         if [[ ${#active_sims[@]} -gt 0 ]]; then
           active_sims_json=$(printf '"%s",' "${active_sims[@]}" | sed 's/,$//')
           active_sims_json="[$active_sims_json]"
         fi
+        # Real fresh adapter inventory (not a placeholder), so a valid-hint client
+        # can qualify for media sims before its first sim-loop status file exists.
+        detect_adapter_inventory
         local ssid_json="null"
         [[ -n "$connected_ssid" ]] && ssid_json="\"$connected_ssid\""
         payload="{
@@ -287,6 +292,7 @@ sys.stdout.write(json.dumps(d))' 2>/dev/null)
           \"config\": {
             \"sim_phy\": \"$(json_escape "$sim_phy")\",
             \"usb_sim_phy\": \"$(json_escape "$usb_sim_phy")\",
+            \"sim_transport_ready\": $transport_json,
             \"dns_fail\": \"$(json_escape "$dns_fail")\",
             \"auth_fail\": \"$(json_escape "$auth_fail")\",
             \"kill_switch\": \"$kill_switch\",
@@ -295,7 +301,7 @@ sys.stdout.write(json.dumps(d))' 2>/dev/null)
             \"wsite\": \"$wsite\"
           },
           \"errors\": [],
-          \"adapters\": []
+          \"adapters\": ${adapters_json:-[]}
         }"
       fi
 

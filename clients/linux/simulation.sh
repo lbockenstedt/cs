@@ -553,10 +553,13 @@ report_status() {
   # (its heartbeat rides a separate backend network, so absence here ≠ offline).
   sim_ip=$(ip -4 -o route get 1.1.1.1 2>/dev/null | grep -oP 'src \K\S+' | head -n1)
   [[ "${gateway_reachable:-}" == "true" ]] && gateway_json=true
-  # An unknown phy runs no sim, so report none as active. The configured-on
-  # flags stay in config for diagnostics and recovery.
+  # Fresh transport readiness (presence only, via the shared helper). Only a
+  # ready transport reports standard sims as active; the configured-on flags
+  # stay in config for diagnostics and recovery.
+  local transport_ready=false transport_json=false
+  if sim_transport_available; then transport_ready=true; transport_json=true; fi
   for sim in dns_fail dns_latency assoc_fail port_flap iperf download www_traffic www_discover rogue_dns rogue_dns_burst ping_test ssidpw_fail auth_fail mac_auth_fail dhcp_fail collab client_offline; do
-    if [[ "${!sim}" == "on" && "${sim_phy:-}" != "unknown" ]]; then
+    if [[ "${!sim}" == "on" && "$transport_ready" == true ]]; then
       [[ $first == true ]] && first=false || active_simulations+=","
       active_simulations+="\"$sim\""
     fi
@@ -577,10 +580,10 @@ report_status() {
   detect_adapter_inventory
   local payload
   printf -v payload \
-    '{"hostname":"%s","simulation_id":"%s","platform":"%s","iteration":%s,"connected_ssid":"%s","ip":"%s","gateway_reachable":%s,"dns_ceiling":%s,"active_simulations":[%s],"errors":%s,"adapters":%s,"config":{"sim_phy":"%s","usb_sim_phy":"%s","kill_switch":"%s","dns_fail":"%s","dns_latency":"%s","iperf":"%s","www_traffic":"%s","www_discover":"%s","rogue_dns":"%s","rogue_dns_burst":"%s","download":"%s","ping_test":"%s","ssidpw_fail":"%s","auth_fail":"%s","mac_auth_fail":"%s","dhcp_fail":"%s","collab":"%s","client_offline":"%s"}}' \
+    '{"hostname":"%s","simulation_id":"%s","platform":"%s","iteration":%s,"connected_ssid":"%s","ip":"%s","gateway_reachable":%s,"dns_ceiling":%s,"active_simulations":[%s],"errors":%s,"adapters":%s,"config":{"sim_phy":"%s","usb_sim_phy":"%s","sim_transport_ready":%s,"kill_switch":"%s","dns_fail":"%s","dns_latency":"%s","iperf":"%s","www_traffic":"%s","www_discover":"%s","rogue_dns":"%s","rogue_dns_burst":"%s","download":"%s","ping_test":"%s","ssidpw_fail":"%s","auth_fail":"%s","mac_auth_fail":"%s","dhcp_fail":"%s","collab":"%s","client_offline":"%s"}}' \
     "$(json_escape "$hostname")" "$(json_escape "${simulation_id:-}")" "$(json_escape "$platform")" \
     "$iteration" "$(json_escape "${connected_ssid:-}")" "$(json_escape "${sim_ip:-}")" "$gateway_json" "$dns_ceiling" "$active_simulations" "$errors_json" "$adapters_json" \
-    "$(json_escape "${sim_phy:-}")" "$(json_escape "${usb_sim_phy:-}")" \
+    "$(json_escape "${sim_phy:-}")" "$(json_escape "${usb_sim_phy:-}")" "$transport_json" \
     "$(json_escape "${kill_switch:-off}")" "$(json_escape "${dns_fail:-off}")" "$(json_escape "${dns_latency:-off}")" "$(json_escape "${iperf:-off}")" \
     "$(json_escape "${www_traffic:-off}")" "$(json_escape "${www_discover:-off}")" "$(json_escape "${rogue_dns:-off}")" "$(json_escape "${rogue_dns_burst:-off}")" "$(json_escape "${download:-off}")" "$(json_escape "${ping_test:-off}")" \
     "$(json_escape "${ssidpw_fail:-off}")" "$(json_escape "${auth_fail:-off}")" "$(json_escape "${mac_auth_fail:-off}")" "$(json_escape "${dhcp_fail:-off}")" \
@@ -625,11 +628,6 @@ _run_apt_once() {
     _apt_done=1
   fi
 }
-if [[ "$sim_phy" == unknown ]]; then
-  report_status 0
-  _isleep 10
-  continue
-fi
 #------------------------------------------------------------
 #Run simulation scripts
 #------------------------------------------------------------
@@ -707,6 +705,21 @@ fi
 #------------------------------------------------------------
 #Attempting WiFi connection
 #------------------------------------------------------------
+# Standard transport gate. Runs AFTER the independent T3 branch above and BEFORE
+# any standard network work. An unknown/invalid sim_phy, or a valid one with no
+# matching physical hardware, runs no standard sim: report, pause, retry the
+# outer loop. The T3 branch above has already run for T3 hosts.
+if ! sim_transport_available; then
+  echo "standard transport unavailable (sim_phy=${sim_phy:-unknown}, no matching hardware) — no standard sims" | tee -a ${LOG_FILE}
+  report_status 0
+  _isleep 10
+  continue
+fi
+# The availability helper works on its own locals and never sets these globals.
+# Reselect the matching adapters now, so a replugged or renamed NIC is used and
+# a stale name from an earlier cycle is never sent a link command.
+detect_wlan_adapter
+detect_eth_adapter
 # Only a wireless intent with a real Wi-Fi adapter associates. Wired and no-radio
 # sims skip the association+teardown so we never key a radio the client doesn't
 # have or wasn't asked to use.
@@ -841,6 +854,17 @@ if [ "$kill_switch" != "on" ]; then
     echo "Config changed — reloading simulation" | tee -a ${LOG_FILE}
     break
   fi
+  # Transport recheck after the reload gates and before any standard network work:
+  # a lost or unmatched adapter reports, pauses and breaks to the outer retry.
+  if ! sim_transport_available; then
+    echo "standard transport lost (sim_phy=${sim_phy:-unknown}) — pausing standard sims" | tee -a ${LOG_FILE}
+    report_status $z
+    _isleep 10
+    break
+  fi
+  # Same reselection as the outer gate: the helper does not set the caller globals.
+  detect_wlan_adapter
+  detect_eth_adapter
   # Beacon the CURRENT config at the TOP of the loop so the dashboard reflects it
   # right away — the report_status at the bottom only fires after all the sims
   # (each a 30s run) finish, which is minutes of staleness.

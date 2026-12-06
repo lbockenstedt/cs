@@ -85,6 +85,9 @@ function Get-AdapterInventory {
             mac = [string]$adapter.MacAddress
             media_type = $media
             is_default_route = $isDefault
+            # Additive: true only for a wired management NIC (169.253/169.254), the same
+            # Test-ManagementAdapter rule the wired selector uses. media_type stays truthful.
+            is_management = [bool](Test-ManagementAdapter -Adapter $adapter)
         }
     }
     return $items
@@ -114,11 +117,12 @@ function Send-Status {
             }
         }
 
-        # An unknown phy runs no sim, so report none as active. The configured-on
-        # flags stay in config for diagnostics and recovery.
+        # Fresh transport readiness (presence only). Only a ready transport reports standard
+        # sims as active; the configured-on flags stay in config for diagnostics.
+        $transportReady = [bool](Test-SimTransportAvailable)
         $activeSimulations = @()
         foreach ($name in @('dns_fail','dns_latency','collab','iperf','download','www_traffic','www_discover','rogue_dns','rogue_dns_burst','ping_test','ssidpw_fail','auth_fail','mac_auth_fail','dhcp_fail','client_offline')) {
-            if ($script:sim_phy -ne 'unknown' -and (Get-Variable -Name $name -Scope Script -ValueOnly -ErrorAction SilentlyContinue) -eq 'on') {
+            if ($transportReady -and (Get-Variable -Name $name -Scope Script -ValueOnly -ErrorAction SilentlyContinue) -eq 'on') {
                 $activeSimulations += $name
             }
         }
@@ -140,6 +144,7 @@ function Send-Status {
             config = @{
                 sim_phy = [string]$script:sim_phy
                 usb_sim_phy = [string]$script:usb_sim_phy
+                sim_transport_ready = $transportReady
                 dot1x_eap = [string]$script:dot1x_eap
                 kill_switch = [string]$script:kill_switch
                 dns_fail = [string]$script:dns_fail
@@ -558,8 +563,8 @@ while ($true) {
     # config: log it, back off with a bounded sleep and skip this iteration. Never guess.
     $rawPhy = $script:sim_phy
     $script:sim_phy = Get-EffectiveSimPhy -Current $script:sim_phy
-    if ($script:sim_phy -eq 'unknown') {
-        Write-SimDebug "ERROR: sim_phy '$rawPhy' is invalid or unresolved; skipping this iteration"
+    if ($script:sim_phy -eq 'unknown' -or -not (Test-SimTransportAvailable)) {
+        Write-SimDebug "ERROR: sim_phy '$rawPhy' is unresolved or has no matching transport hardware; skipping this iteration"
         Send-Status -Iteration 0
         Start-Sleep -Seconds 60
         continue
@@ -646,7 +651,17 @@ while ($true) {
             if ($script:rapid_update -eq 'on') {
                 . 'C:\Scripts\update.ps1'
             }
+            # Transport recheck after rapid update, before gateway/connect/dispatch work.
+            # A lost or unmatched adapter reports, pauses and breaks to the outer retry.
+            if (-not (Test-SimTransportAvailable)) {
+                Write-SimDebug "standard transport lost (sim_phy=$($script:sim_phy)); pausing standard sims"
+                Send-Status -Iteration $z
+                Start-Sleep -Seconds 10
+                break
+            }
+            # Same reselection as the outer gate: the availability check does not set these.
             $wladapter = Get-WifiAdapter
+            $eadapter = Get-EthernetAdapter
             $gateway = Get-DefaultGateway
             $script:gateway_reachable = Test-GatewayReachable -Gateway $gateway
             Send-Status -Iteration $z

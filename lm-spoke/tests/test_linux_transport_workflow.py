@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 import pytest
 
@@ -36,14 +37,26 @@ PHY_CASES = [
 ]
 
 
-def _media_ok_on(config, sim_id):
-    """Feed a captured producer config to the real engine media gate (no inventory)."""
+def _media_ok_on(payload, sim_id):
+    """Feed a captured producer payload (its real adapters AND config) to the engine gate."""
     src = str(pathlib.Path(__file__).resolve().parents[1] / "src")
     if src not in sys.path:
         sys.path.insert(0, src)
     from sim_quota_engine import SimQuotaEngine
     return SimQuotaEngine.__new__(SimQuotaEngine)._media_ok(
-        {"config": config, "adapters": []}, sim_id)
+        {"config": payload["config"], "adapters": payload.get("adapters") or []}, sim_id)
+
+
+# Fake matching hardware for a valid-PHY fixture: one wired and one wireless
+# non-management adapter. The readiness helper and the inventory both read these
+# stubs, so a valid case reports real matching media.
+HW_STUBS = """
+detect_wlan_adapter() { wladapter=wlan0; }
+detect_eth_adapter() { eadapter=eth0; }
+detect_adapter_inventory() {
+  adapters_json='[{"name":"eth0","media_type":"wired","is_management":false},{"name":"wlan0","media_type":"wireless","is_management":false}]'
+}
+"""
 
 
 @pytest.mark.parametrize("usb,configured,sim,usb_expected,active", PHY_CASES)
@@ -65,7 +78,7 @@ def test_real_status_payload_carries_the_resolved_usb_flag(
     body = function + """
 _dns_ceiling_saved() { printf 0; }
 web_server=on; server_url=https://example.invalid; hostname=test-client; platform=linux
-""" + f'sim_phy={configured}; wladapter=""; error_log=()\n' + """dns_fail=on; auth_fail=on
+""" + HW_STUBS + f'sim_phy={configured}; wladapter=""; error_log=()\n' + """dns_fail=on; auth_fail=on
 resolve_sim_phy || true
 report_status 0
 """
@@ -77,66 +90,11 @@ report_status 0
     assert cfg["usb_sim_phy"] == usb_expected
     assert payload["active_simulations"] == active
     assert cfg["dns_fail"] == "on" and cfg["auth_fail"] == "on"
-    assert _media_ok_on(cfg, "dns_fail") is (sim != "unknown")
-    assert _media_ok_on(cfg, "") is (sim != "unknown")
+    assert _media_ok_on(payload, "dns_fail") is (sim != "unknown")
+    assert _media_ok_on(payload, "") is (sim != "unknown")
 
 
-def _cache_worker_payload(tmp_path, *, usb=None, configured="wireless", status=None):
-    """Run dashboard.sh run_cache_worker for ONE iteration and return its heartbeat.
 
-    The worker's status file goes to a tmp path. `status` (a dict) writes that
-    file so the authoritative-forwarding branch runs. None leaves it absent, so
-    the locally built fallback runs. `usb` writes the USB hint; None leaves it
-    absent. Network commands are stubbed. `sleep` exits, ending the loop after
-    its first iteration.
-    """
-    hint = tmp_path / "usb-phy-override.conf"
-    if usb is not None:
-        hint.write_text(f"sim_phy={usb}\n")
-    status_file = tmp_path / "client-status.json"
-    if status is not None:
-        status_file.write_text(json.dumps(status))
-    payload_out = tmp_path / "heartbeat.json"
-    cache = tmp_path / "cache"
-    source = _read("dashboard.sh")
-    fn = re.search(r"^run_cache_worker\(\) \{\n.*?^\}", source, re.M | re.S).group(0)
-    fn = fn.replace("/usr/local/scripts/client-status.json", str(status_file))
-    body = f"""
-CACHE_DIR="{cache}"; HOSTNAME=test-client; refresh_rate=60
-web_server=on; server_url=https://example.invalid
-refresh_config() {{
-  kill_switch=off; sim_load=5; ssid=lab; wsite=MIA; simulation_id=s1
-  dns_fail=on; auth_fail=on; sim_phy="{configured}"
-  resolve_sim_phy || true
-}}
-detect_phy_type() {{ phy_type=wireless; }}
-curl() {{
-  local a prev=""
-  for a in "$@"; do
-    if [[ "$prev" == -d ]]; then printf '%s' "$a" > "{payload_out}"; fi
-    prev="$a"
-  done
-  printf '{{}}'
-}}
-sleep() {{ exit 0; }}
-""" + fn + "\nrun_cache_worker\n"
-    result, _ = _run(tmp_path, body, _CS_PHY_OVERRIDE_FILE=str(hint))
-    assert result.returncode == 0, result.stderr
-    return json.loads(payload_out.read_text())
-
-
-@pytest.mark.parametrize("usb,configured,sim,usb_expected,active", PHY_CASES)
-def test_dashboard_fallback_reports_resolved_phy_and_gates_active(
-        tmp_path, usb, configured, sim, usb_expected, active):
-    """The dashboard's local fallback heartbeat carries the same PHY truth as the producer."""
-    payload = _cache_worker_payload(tmp_path, usb=usb, configured=configured)
-    cfg = payload["config"]
-    assert cfg["sim_phy"] == sim
-    assert cfg["usb_sim_phy"] == usb_expected
-    assert payload["active_simulations"] == active
-    assert cfg["dns_fail"] == "on" and cfg["auth_fail"] == "on"
-    assert _media_ok_on(cfg, "dns_fail") is (sim != "unknown")
-    assert _media_ok_on(cfg, "") is (sim != "unknown")
 
 
 def test_dashboard_forwards_authoritative_status_unchanged(tmp_path):
@@ -171,8 +129,8 @@ def test_agent_fallback_status_marks_unknown_phy_and_reports_no_sims():
     st = ns["fallback_status"]()
     assert st["config"] == {"sim_phy": "unknown"}
     assert st["active_simulations"] == []
-    assert _media_ok_on(st["config"], "dns_fail") is False
-    assert _media_ok_on(st["config"], "") is False
+    assert _media_ok_on({"config": st["config"], "adapters": []}, "dns_fail") is False
+    assert _media_ok_on({"config": st["config"], "adapters": []}, "") is False
 
 # Records every nmcli call. `device show` reports $NM_TYPE (the media type the
 # real helper reads), `device wifi list` reports $SSID_LIST, `device status`
@@ -187,11 +145,17 @@ esac
 exit 0
 """
 
-# Records every ip call. `addr show` prints $IP_ADDR as the interface address.
+# Records every ip call. `ip -br link` lists $LINKS (when set), `addr show` prints
+# $IP_ADDR, and a 169.254 address for each name in $APIPA_IF (a management NIC).
 IP_STUB = """#!/bin/bash
 echo "ip $*" >> "$CALLS"
 case "$*" in
-  *"addr show"*) [ -n "$IP_ADDR" ] && echo "    inet $IP_ADDR scope global" ;;
+  *"-br link"*) [ -n "$LINKS" ] && printf '%s\\n' "$LINKS" ;;
+  *"addr show"*)
+    for n in ${APIPA_IF:-}; do
+      [[ "$*" == *"dev $n"* ]] && echo "    inet 169.254.1.2/16 scope link"
+    done
+    [ -n "$IP_ADDR" ] && echo "    inet $IP_ADDR scope global" ;;
 esac
 exit 0
 """
@@ -410,6 +374,407 @@ def test_initial_connect_is_wifi_gated():
     """The first connect_wifi runs only when _wifi_allowed."""
     text = _read("simulation.sh")
     assert "if _wifi_allowed; then\n  connect_wifi 30\nfi" in text
+
+
+def _cache_worker_payload(tmp_path, *, usb=None, configured="wireless", status=None, extra=""):
+    """Run dashboard.sh run_cache_worker for ONE iteration and return its heartbeat.
+
+    The worker's status file goes to a tmp path. `status` (a dict) writes that
+    file so the authoritative-forwarding branch runs. None leaves it absent, so
+    the locally built fallback runs. `usb` writes the USB hint; None leaves it
+    absent. `extra` is shell appended after the hardware stubs (overrides).
+    Network commands are stubbed. `sleep` exits, ending the loop after its first
+    iteration.
+    """
+    hint = tmp_path / "usb-phy-override.conf"
+    if usb is not None:
+        hint.write_text(f"sim_phy={usb}\n")
+    status_file = tmp_path / "client-status.json"
+    if status is not None:
+        status_file.write_text(json.dumps(status))
+    payload_out = tmp_path / "heartbeat.json"
+    cache = tmp_path / "cache"
+    source = _read("dashboard.sh")
+    fn = re.search(r"^run_cache_worker\(\) \{\n.*?^\}", source, re.M | re.S).group(0)
+    fn = fn.replace("/usr/local/scripts/client-status.json", str(status_file))
+    body = f"""
+CACHE_DIR="{cache}"; HOSTNAME=test-client; refresh_rate=60
+web_server=on; server_url=https://example.invalid
+refresh_config() {{
+  kill_switch=off; sim_load=5; ssid=lab; wsite=MIA; simulation_id=s1
+  dns_fail=on; auth_fail=on; sim_phy="{configured}"
+  resolve_sim_phy || true
+}}
+detect_phy_type() {{ phy_type=wireless; }}
+curl() {{
+  local a prev=""
+  for a in "$@"; do
+    if [[ "$prev" == -d ]]; then printf '%s' "$a" > "{payload_out}"; fi
+    prev="$a"
+  done
+  printf '{{}}'
+}}
+sleep() {{ exit 0; }}
+""" + HW_STUBS + extra + fn + "\nrun_cache_worker\n"
+    result, _ = _run(tmp_path, body, _CS_PHY_OVERRIDE_FILE=str(hint))
+    assert result.returncode == 0, result.stderr
+    return json.loads(payload_out.read_text())
+
+
+@pytest.mark.parametrize("usb,configured,sim,usb_expected,active", PHY_CASES)
+def test_dashboard_fallback_reports_resolved_phy_and_gates_active(
+        tmp_path, usb, configured, sim, usb_expected, active):
+    """The dashboard's local fallback heartbeat carries the same PHY truth as the producer."""
+    payload = _cache_worker_payload(tmp_path, usb=usb, configured=configured)
+    cfg = payload["config"]
+    assert cfg["sim_phy"] == sim
+    assert cfg["usb_sim_phy"] == usb_expected
+    assert payload["active_simulations"] == active
+    assert cfg["dns_fail"] == "on" and cfg["auth_fail"] == "on"
+    assert _media_ok_on(payload, "dns_fail") is (sim != "unknown")
+    assert _media_ok_on(payload, "") is (sim != "unknown")
+
+
+_ADAPTERS_STUB = ('[{"name":"eth0","media_type":"wired","is_management":false}]')
+
+
+def test_dashboard_fallback_reports_fresh_inventory_and_readiness_true(tmp_path):
+    """The fallback sends the real fresh inventory, a bool ready flag, and its active sims when ready."""
+    payload = _cache_worker_payload(
+        tmp_path, usb="wired", configured="wireless",
+        extra=f"sim_transport_available() {{ return 0; }}\n")
+    assert payload["config"]["sim_transport_ready"] is True
+    assert payload["active_simulations"] == ["dns_fail", "auth_fail"]
+    assert payload["adapters"] == json.loads(
+        '[{"name":"eth0","media_type":"wired","is_management":false},'
+        '{"name":"wlan0","media_type":"wireless","is_management":false}]')
+
+
+def test_dashboard_fallback_suppresses_active_when_transport_not_ready(tmp_path):
+    """Valid hint but no matching hardware: ready false, zero actives, config flags unchanged."""
+    payload = _cache_worker_payload(
+        tmp_path, usb="wired", configured="wireless",
+        extra="sim_transport_available() { return 1; }\n"
+              f"detect_adapter_inventory() {{ adapters_json='{_ADAPTERS_STUB}'; }}\n")
+    assert payload["config"]["sim_transport_ready"] is False
+    assert payload["active_simulations"] == []
+    assert payload["config"]["dns_fail"] == "on" and payload["config"]["auth_fail"] == "on"
+    assert payload["config"]["usb_sim_phy"] == "ethernet"
+    assert payload["adapters"] == json.loads(_ADAPTERS_STUB)
+
+
+def test_report_status_suppresses_active_and_reports_readiness_false(tmp_path):
+    """report_status must not claim standard sims active when the transport is not ready."""
+    status = tmp_path / "client-status.json"
+    source = _read("simulation.sh")
+    function = re.search(r"^report_status\(\) \{\n.*?^\}", source, re.M | re.S).group(0)
+    function = function.replace("/usr/local/scripts/client-status.json", str(status))
+    body = function + """
+_dns_ceiling_saved() { printf 0; }
+web_server=on; server_url=https://example.invalid; hostname=test-client; platform=linux
+sim_transport_available() { return 1; }
+detect_adapter_inventory() { adapters_json='[]'; }
+sim_phy=wireless; wladapter=""; error_log=(); dns_fail=on; auth_fail=on
+report_status 0
+"""
+    result, _ = _run(tmp_path, body)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(status.read_text())
+    assert payload["config"]["sim_transport_ready"] is False
+    assert payload["active_simulations"] == []
+    assert payload["config"]["sim_phy"] == "wireless"
+    assert payload["config"]["dns_fail"] == "on" and payload["config"]["auth_fail"] == "on"
+
+
+def test_report_status_reports_readiness_true_and_actives(tmp_path):
+    """A ready transport reports a strict JSON true and its configured-on sims."""
+    status = tmp_path / "client-status.json"
+    source = _read("simulation.sh")
+    function = re.search(r"^report_status\(\) \{\n.*?^\}", source, re.M | re.S).group(0)
+    function = function.replace("/usr/local/scripts/client-status.json", str(status))
+    body = function + """
+_dns_ceiling_saved() { printf 0; }
+web_server=on; server_url=https://example.invalid; hostname=test-client; platform=linux
+sim_transport_available() { return 0; }
+detect_adapter_inventory() { adapters_json='[{"name":"eth0","media_type":"wired","is_management":false}]'; }
+sim_phy=ethernet; wladapter=""; error_log=(); dns_fail=on; auth_fail=on
+report_status 0
+"""
+    result, _ = _run(tmp_path, body)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(status.read_text())
+    assert payload["config"]["sim_transport_ready"] is True
+    assert payload["active_simulations"] == ["dns_fail", "auth_fail"]
+
+
+# Synthetic hardware for the captured-payload matrix. The real selectors and
+# inventory read it through _CS_SYS_CLASS_NET (wired: device + type 1, wireless:
+# phy80211), and `ip` lists the links and APIPA addresses from env.
+HW_CASES = {
+    # case: (usb hint tag, [(iface, media)], management-APIPA ifaces)
+    "matching": ("wired", [("eth0", "wired")], ()),
+    "wireless_matching": ("wireless", [("wlan0", "wireless")], ()),
+    "missing": ("wired", [], ()),
+    "mismatched": ("wired", [("wlan0", "wireless")], ()),
+    "management_only": ("wired", [("eth0", "wired")], ("eth0",)),
+}
+
+
+def _make_sysfs(net, links):
+    """Create synthetic /sys/class/net entries: a wired NIC has device + type 1, a radio has phy80211."""
+    for name, media in links:
+        iface = net / name
+        iface.mkdir(parents=True)
+        if media == "wireless":
+            (iface / "phy80211").mkdir()
+        else:
+            (iface / "device").mkdir()
+            (iface / "type").write_text("1\n")
+
+
+def _hw_payload(tmp_path, case):
+    """Run real report_status over real selectors, inventory and hint; return its payload."""
+    hint_tag, links, apipa = HW_CASES[case]
+    status = tmp_path / "client-status.json"
+    source = _read("simulation.sh")
+    function = re.search(r"^report_status\(\) \{\n.*?^\}", source, re.M | re.S).group(0)
+    function = function.replace("/usr/local/scripts/client-status.json", str(status))
+    net = tmp_path / "sys"
+    _make_sysfs(net, links)
+    hint = tmp_path / "usb-phy-override.conf"
+    hint.write_text(f"sim_phy={hint_tag}\n")
+    body = function + """
+_dns_ceiling_saved() { printf 0; }
+web_server=on; server_url=https://example.invalid; hostname=test-client; platform=linux
+sim_phy=wireless; resolve_sim_phy
+dns_fail=on; auth_fail=on
+report_status 0
+"""
+    env = {
+        "LINKS": "\n".join(f"{name} UP" for name, _ in links),
+        "APIPA_IF": " ".join(apipa),
+        "_CS_SYS_CLASS_NET": str(net),
+        "_CS_PHY_OVERRIDE_FILE": str(hint),
+    }
+    result, _ = _run(tmp_path, body, **env)
+    assert result.returncode == 0, result.stderr
+    return json.loads(status.read_text())
+
+
+@pytest.mark.parametrize("case", ["missing", "mismatched", "management_only"])
+def test_captured_payload_fails_closed_without_matching_hardware(tmp_path, case):
+    """Missing, mismatched or management-only hardware reports not ready, no actives, and the engine blocks."""
+    payload = _hw_payload(tmp_path, case)
+    assert payload["config"]["sim_phy"] == "ethernet"
+    assert payload["config"]["usb_sim_phy"] == "ethernet"
+    assert payload["config"]["sim_transport_ready"] is False
+    assert payload["active_simulations"] == []
+    assert payload["config"]["dns_fail"] == "on" and payload["config"]["auth_fail"] == "on"
+    assert _media_ok_on(payload, "port_flap") is False
+    assert _media_ok_on(payload, "dns_fail") is False
+
+
+def test_captured_payload_matching_wired_hardware_is_ready_and_eligible(tmp_path):
+    """Control: matching non-management wired hardware reports ready and qualifies the wired sim."""
+    payload = _hw_payload(tmp_path, "matching")
+    assert payload["config"]["sim_transport_ready"] is True
+    assert payload["config"]["usb_sim_phy"] == "ethernet"
+    assert payload["active_simulations"] == ["dns_fail", "auth_fail"]
+    assert _media_ok_on(payload, "port_flap") is True
+
+
+def test_captured_payload_matching_wireless_hardware_is_ready_and_eligible(tmp_path):
+    """Control: a wireless hint with a matching radio is ready and qualifies the wireless sim."""
+    payload = _hw_payload(tmp_path, "wireless_matching")
+    assert payload["config"]["sim_phy"] == "wireless"
+    assert payload["config"]["sim_transport_ready"] is True
+    assert payload["active_simulations"] == ["dns_fail", "auth_fail"]
+    assert _media_ok_on(payload, "assoc_fail") is True
+    assert _media_ok_on(payload, "port_flap") is False
+
+
+# ---------------------------------------------------------------------------
+# Outer decision block: T3 runs independently; standard network work needs a
+# matching transport. The block is extracted from the live simulation.sh (the
+# T3 branch through the first standard Wi-Fi connect) and driven with stubs.
+# ---------------------------------------------------------------------------
+
+OUTER_HARNESS = """
+_isleep() {{ echo "ISLEEP $1"; }}
+report_status() {{ echo "REPORT $1"; }}
+detect_t3_pci() {{ return {t3}; }}
+run_iot_simulation() {{ echo "IOT $*"; }}
+_ssid_auth() {{ echo psk; }}
+_wifi_allowed() {{ return {wifi}; }}
+connect_wifi() {{ echo "CONNECT wl=$wladapter el=$eadapter"; }}
+ea_down() {{ echo EA_DOWN; }}
+sudo() {{ echo "SUDO $*"; }}
+{helpers}
+sim_phy="{phy}"; ssid=lab; ssidpw=pw; z=0; LOG_FILE=/dev/null
+{presets}
+for _once in 1; do
+{prefix}{block}
+echo "SEL wl=$wladapter el=$eadapter"
+done
+echo END
+"""
+
+
+def _outer_block(source=None):
+    """Return the live outer block: from after _run_apt_once() through the first standard connect."""
+    text = source if source is not None else _read("simulation.sh")
+    m = re.search(r"^_run_apt_once\(\) \{\n.*?^\}\n(.*?^if _wifi_allowed; then\n  connect_wifi 30\nfi\n)",
+                  text, re.M | re.S)
+    assert m, "outer T3 + standard block not found in simulation.sh"
+    return m.group(1)
+
+
+def _inner_recheck_block():
+    """Return the live inner-loop transport recheck, including its reselection lines."""
+    m = re.search(r"^  if ! sim_transport_available; then\n    echo \"standard transport lost.*?^  detect_eth_adapter\n",
+                  _read("simulation.sh"), re.M | re.S)
+    assert m, "inner transport recheck not found in simulation.sh"
+    return m.group(0)
+
+
+def _drive(tmp_path, *, phy, t3, wifi, helpers, presets="", env=None, prefix="", block=None):
+    """Run the block once in a fresh directory; return (stdout, call log)."""
+    body = OUTER_HARNESS.format(t3=t3, wifi=wifi, phy=phy, helpers=helpers, presets=presets,
+                                prefix=prefix, block=block if block is not None else _outer_block())
+    run_dir = pathlib.Path(tempfile.mkdtemp(dir=tmp_path))
+    result, calls = _run(run_dir, body, **(env or {}))
+    assert result.returncode == 0, result.stderr
+    return result.stdout, calls
+
+
+def _outer(tmp_path, phy, t3, wifi, transport, prefix=""):
+    """Run one outer pass of the live T3 + standard block, with a stubbed transport helper."""
+    out, _ = _drive(tmp_path, phy=phy, t3=t3, wifi=wifi,
+                    helpers=f"sim_transport_available() {{ return {transport}; }}", prefix=prefix)
+    return out
+
+
+# The pre-fix early guard from HEAD clients/linux/simulation.sh, placed before the
+# T3 branch. It is used only to show the harness catches that bug.
+OLD_UNKNOWN_GUARD = """if [[ "$sim_phy" == unknown ]]; then
+  report_status 0
+  _isleep 10
+  continue
+fi
+"""
+
+
+def _live(tmp_path, phy, links, *, apipa=(), wl="", el="", wifi=0, block=None):
+    """Run the block with the REAL transport helper and selectors over a synthetic sysfs tree.
+
+    wl/el are the stale globals from an earlier cycle. Returns (stdout, call log).
+    """
+    net = tmp_path / "sys"
+    _make_sysfs(net, links)
+    env = {
+        "LINKS": "\n".join(f"{name} UP" for name, _ in links),
+        "APIPA_IF": " ".join(apipa),
+        "_CS_SYS_CLASS_NET": str(net),
+    }
+    return _drive(tmp_path, phy=phy, t3=1, wifi=wifi, helpers="",
+                  presets=f'wladapter="{wl}"; eadapter="{el}"', env=env, block=block)
+
+
+
+def test_t3_runs_with_unknown_standard_phy(tmp_path):
+    """Unknown standard PHY must not block the independent T3 branch."""
+    out = _outer(tmp_path, "unknown", t3=0, wifi=1, transport=1)
+    assert "IOT " in out
+    assert "CONNECT" not in out
+
+
+def test_t3_runs_with_invalid_standard_phy_and_ordinary_wireless_missing_hardware(tmp_path):
+    """Invalid hint or unmatched wireless hardware: T3 runs, standard connect is unreachable."""
+    out = _outer(tmp_path, "bogus", t3=0, wifi=1, transport=1)
+    assert "IOT " in out and "CONNECT" not in out
+    out = _outer(tmp_path, "wireless", t3=0, wifi=0, transport=1)
+    assert "CONNECT" not in out
+
+
+@pytest.mark.parametrize("phy", ["unknown", "ethernet", "wireless"])
+def test_ordinary_client_without_matching_hardware_cannot_reach_standard_connect(tmp_path, phy):
+    """No T3 hardware and no matching transport: pause 10s, no standard connect or dispatch."""
+    out = _outer(tmp_path, phy, t3=1, wifi=0, transport=1)
+    assert "CONNECT" not in out
+    assert "SUDO" not in out
+    assert "REPORT 0" in out and "ISLEEP 10" in out
+    assert "END" in out
+
+
+def test_ordinary_valid_wireless_with_matching_hardware_still_connects(tmp_path):
+    """Control: a ready wireless transport with a Wi-Fi adapter still associates."""
+    out = _outer(tmp_path, "wireless", t3=1, wifi=0, transport=0)
+    assert "CONNECT" in out
+    assert "REPORT 0" not in out
+
+
+def test_pre_fix_unknown_guard_would_skip_t3_in_this_harness(tmp_path):
+    """Sanity check: the pre-fix early guard (HEAD) placed before T3 stops T3. The unknown-PHY T3 test fails on that code."""
+    out = _outer(tmp_path, "unknown", t3=0, wifi=1, transport=1, prefix=OLD_UNKNOWN_GUARD)
+    assert "IOT " not in out
+    assert "REPORT 0" in out
+
+
+def test_outer_reselects_replugged_wired_adapter_before_standard_work(tmp_path):
+    """Hotplug: a wired NIC renamed while the stale name was cached is reselected before any standard work."""
+    out, _ = _live(tmp_path, "ethernet", [("eth1", "wired")], el="eth0", wifi=1)
+    assert "SEL wl= el=eth1" in out
+    assert "REPORT" not in out and "ISLEEP" not in out
+
+
+def test_outer_reselects_replugged_radio_before_connect(tmp_path):
+    """Hotplug: a Wi-Fi radio renamed while the stale name was cached is the one that associates."""
+    out, _ = _live(tmp_path, "wireless", [("wlan1", "wireless")], wl="wlan0", wifi=0)
+    assert "CONNECT wl=wlan1" in out
+    assert "CONNECT wl=wlan0" not in out
+
+
+def test_outer_unavailable_path_does_not_select_or_touch_network(tmp_path):
+    """No matching hardware: report and pause only. No connect, no link or Wi-Fi command."""
+    out, calls = _live(tmp_path, "ethernet", [("wlan0", "wireless")], el="eth0", wifi=1)
+    assert "REPORT 0" in out and "ISLEEP 10" in out and "END" in out
+    assert "CONNECT" not in out and "SUDO" not in out and "SEL" not in out
+    assert not re.search(r"link set|device wifi|connection (up|down|modify)|rfkill", calls)
+
+
+def test_inner_recheck_reselects_replugged_adapter_before_standard_work(tmp_path):
+    """Inner loop: a replugged wired NIC is reselected by the recheck itself."""
+    out, _ = _live(tmp_path, "ethernet", [("eth1", "wired")], el="eth0", wifi=1,
+                   block=_inner_recheck_block())
+    assert "SEL wl= el=eth1" in out
+
+
+def test_inner_recheck_missing_transport_reports_pauses_and_breaks(tmp_path):
+    """Inner loop: transport lost mid-cycle reports, pauses 10s and leaves the loop without selecting anything."""
+    out, _ = _live(tmp_path, "ethernet", [], el="eth0", wifi=1, block=_inner_recheck_block())
+    assert "REPORT 0" in out and "ISLEEP 10" in out
+    assert "SEL" not in out
+
+
+def test_outer_guard_is_after_t3_and_before_standard_connect():
+    """Source wiring: the transport gate is after the T3 branch and before standard connect."""
+    text = _read("simulation.sh")
+    t3 = text.index("if type -t detect_t3_pci")
+    gate = text.index("if ! sim_transport_available; then")
+    attempt = text.index("if _wifi_allowed; then\n  connect_wifi 30")
+    assert t3 < gate < attempt
+    assert "if [[ \"$sim_phy\" == unknown ]]; then\n  report_status 0" not in text
+
+
+def test_inner_loop_rechecks_transport_before_standard_work():
+    """Inner loop: after the reload gate, a missing transport reports, pauses 10s and breaks to the outer retry."""
+    text = _read("simulation.sh")
+    reload = text.index('echo "Config changed — reloading simulation"')
+    recheck = text.index("if ! sim_transport_available; then", reload)
+    first_standard = text.index("connect_wifi", reload)
+    assert reload < recheck < first_standard
+    window = text[recheck:recheck + 400]
+    assert "report_status" in window and "_isleep 10" in window and "break" in window
 
 
 def test_no_ethernet_inequality_wifi_gates_remain():

@@ -155,6 +155,20 @@ detect_eth_adapter() {
   done < <(_adapter_names)
 }
 
+# Presence-only transport check for the current sim_phy: true when the matching
+# physical interface exists (wireless -> detect_wlan_adapter, ethernet ->
+# detect_eth_adapter). No carrier, DHCP, gateway, route or enabled-state tests.
+# wladapter/eadapter are local so the selectors never change the caller's globals.
+# Any other sim_phy (unknown, invalid, empty) is unavailable.
+sim_transport_available() {
+  local wladapter="" eadapter=""
+  case "${sim_phy:-}" in
+    wireless) detect_wlan_adapter; [[ -n "$wladapter" ]] ;;
+    ethernet) detect_eth_adapter; [[ -n "$eadapter" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
 # Enumerate EVERY non-loopback interface (not just the default-route one that
 # detect_phy_type classifies) and classify each wired/wireless/other, so the
 # hub/spoke can see a client's full adapter mix — e.g. a T2 box with one wired
@@ -163,10 +177,13 @@ detect_eth_adapter() {
 # report_status); detect_phy_type/detect_wlan_adapter/detect_eth_adapter stay
 # local-only (dashboard display, connect/reset targeting).
 # Sets $adapters_json — a JSON array of
-#   {"name","mac","media_type":"wired"|"wireless"|"other","is_default_route"}
+#   {"name","mac","media_type":"wired"|"wireless"|"other","is_default_route","is_management"}
+# is_management is additive: true only for a wired interface that has a
+# 169.253/169.254 APIPA address (the same _adapter_apipa condition the wired
+# selector uses). media_type stays truthful for every interface.
 detect_adapter_inventory() {
   adapters_json="[]"
-  local default_iface entries="" first=true line name mac media is_default
+  local default_iface entries="" first=true line name mac media is_default is_mgmt
   default_iface=$(ip route show default 2>/dev/null \
     | awk '/default/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
   while read -r line; do
@@ -180,9 +197,11 @@ detect_adapter_inventory() {
     media=$(_adapter_media_type "$name")
     is_default=false
     [[ "$name" == "$default_iface" ]] && is_default=true
+    is_mgmt=false
+    [[ "$media" == wired ]] && _adapter_apipa "$name" && is_mgmt=true
     [[ $first == true ]] && first=false || entries+=","
-    entries+=$(printf '{"name":"%s","mac":"%s","media_type":"%s","is_default_route":%s}' \
-      "$(json_escape "$name")" "$(json_escape "$mac")" "$media" "$is_default")
+    entries+=$(printf '{"name":"%s","mac":"%s","media_type":"%s","is_default_route":%s,"is_management":%s}' \
+      "$(json_escape "$name")" "$(json_escape "$mac")" "$media" "$is_default" "$is_mgmt")
   done < <(ip -br link 2>/dev/null)
   adapters_json="[${entries}]"
 }

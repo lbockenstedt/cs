@@ -21,9 +21,10 @@ FUNCTIONS = {
         "Get-AdapterMediaType", "Test-ApipaAdapter", "Select-SimAdapter",
         "Get-WlanAdapter", "Get-EthAdapter", "Get-DefaultRouteIfIndex",
         "Test-ManagementAdapter", "Test-SimAdapterEnableAllowed", "Get-PhyType", "Get-EffectiveSimPhy",
+        "Test-SimTransportAvailable",
     ],
     "network_common.ps1": ["Get-WifiAdapter", "Get-EthernetAdapter", "Test-WifiAllowed"],
-    "simulation.ps1": ["Connect-Wifi", "Manage-Connection", "Get-AdapterInventory"],
+    "simulation.ps1": ["Connect-Wifi", "Manage-Connection", "Get-AdapterInventory", "Send-Status"],
 }
 
 # Hardware metadata shapes. Names are deliberately NOT used by the classifier, so a
@@ -147,7 +148,9 @@ $script:dns_fail='on'; $script:auth_fail='on'
     body += _emit("result = $script:sent.config.usb_sim_phy; actual = $script:sim_phy; "
                   "active = @($script:sent.active_simulations); "
                   "dns = $script:sent.config.dns_fail; auth = $script:sent.config.auth_fail")
-    out = _run(tmp_path, body)
+    # Matching hardware for each valid hint: presence is what makes the transport ready.
+    matching = {"wired": [_adapter("Ethernet", 1, **ETH)], "wireless": [_adapter("Wi-Fi", 2, **WIFI)]}
+    out = _run(tmp_path, body, adapters=matching.get(tag, []))
     assert out["result"] == out["actual"] == expected
     assert out["active"] == active
     assert out["dns"] == "on" and out["auth"] == "on"
@@ -505,3 +508,144 @@ def test_run_simulation_passes_resolved_phy_only_to_dhcp_fail(tmp_path):
     assert "dhcp_fail.ps1" in dhcp_cmd
     assert dhcp_cmd.endswith(" -Phy 'ethernet'")
     assert "-Phy" not in dns_cmd
+
+
+# ── Readiness (Test-SimTransportAvailable), inventory is_management, Send-Status ──
+# Presence only: a matching physical adapter is enough, with no address, route or
+# carrier test. A wired management NIC (APIPA) never counts as ethernet transport.
+
+APIPA = "169.254.10.4"
+
+
+def _ready(tmp_path, phy, adapters, ips=()):
+    """Return Test-SimTransportAvailable for sim_phy = phy over the given hardware."""
+    body = f"$script:sim_phy = '{phy}'\n$r = [bool](Test-SimTransportAvailable)\n"
+    out = _run(tmp_path, body + _emit("r = $r"), adapters=adapters, ips=ips)
+    return out["r"]
+
+
+@pytest.mark.parametrize("phy,adapters,ips,expected", [
+    ("ethernet", [_adapter("Ethernet", 1, **ETH)], [], True),
+    ("wireless", [_adapter("Wi-Fi", 2, **WIFI)], [], True),
+    ("ethernet", [_adapter("Ethernet", 1, status="Disconnected", **ETH)], [], True),
+    ("ethernet", [_adapter("Ethernet", 1, **ETH)], [_ip(1, "10.0.0.5")], True),
+    ("wireless", [_adapter("Wi-Fi", 2, **WIFI)], [_ip(2, APIPA)], True),
+    ("ethernet", [_adapter("Ethernet", 1, **ETH)], [_ip(1, APIPA)], False),
+    ("ethernet", [_adapter("Wi-Fi", 2, **WIFI)], [], False),
+    ("wireless", [_adapter("Ethernet", 1, **ETH)], [], False),
+    ("ethernet", [], [], False),
+    ("wireless", [], [], False),
+    ("unknown", [_adapter("Ethernet", 1, **ETH), _adapter("Wi-Fi", 2, **WIFI)], [], False),
+    ("bogus", [_adapter("Ethernet", 1, **ETH)], [], False),
+])
+def test_transport_readiness_is_presence_only(tmp_path, phy, adapters, ips, expected):
+    """Matching physical hardware is ready; management-only, mismatched, missing or unknown is not."""
+    assert _ready(tmp_path, phy, adapters, ips) is expected
+
+
+def test_transport_readiness_does_not_mutate_adapters_or_globals(tmp_path):
+    """The check only reads: no enable or disable call, and sim_phy is left unchanged."""
+    body = ("$script:sim_phy = 'wireless'\n"
+            "$r = [bool](Test-SimTransportAvailable)\n"
+            "$after = $script:sim_phy\n")
+    out = _run(tmp_path, body + _emit("r = $r; after = $after"),
+               adapters=[_adapter("Wi-Fi", 2, **WIFI)])
+    assert out["r"] is True and out["after"] == "wireless"
+    assert not any(c.startswith(("enable:", "disable:")) for c in out["calls"])
+
+
+def test_inventory_is_management_false_for_wired_nic_without_apipa(tmp_path):
+    """A wired NIC with no APIPA address is not management. The APIPA cases are in the next test."""
+    body = "$inv = @(Get-AdapterInventory)\n"
+    out = _run(tmp_path, body + _emit("inv = $inv"), adapters=[_adapter("Ethernet", 1, **ETH)], ips=())
+    assert out["inv"][0]["is_management"] is False
+
+
+@pytest.mark.parametrize("name,adapter,ip,media,mgmt", [
+    ("Ethernet", _adapter("Ethernet", 1, **ETH), _ip(1, APIPA), "wired", True),
+    ("Ethernet", _adapter("Ethernet", 1, **ETH), _ip(1, "169.253.5.5"), "wired", True),
+    ("Ethernet", _adapter("Ethernet", 1, **ETH), _ip(1, "10.0.0.5"), "wired", False),
+    ("Wi-Fi", _adapter("Wi-Fi", 2, **WIFI), _ip(2, APIPA), "wireless", False),
+])
+def test_inventory_is_management_keeps_truthful_media_type(tmp_path, name, adapter, ip, media, mgmt):
+    """is_management is additive: media_type stays truthful and wireless APIPA is never management."""
+    out = _run(tmp_path, "$inv = @(Get-AdapterInventory)\n" + _emit("inv = $inv"),
+               adapters=[adapter], ips=[ip])
+    entry = out["inv"][0]
+    assert entry["media_type"] == media
+    assert entry["is_management"] is mgmt
+
+
+PRELUDE_STATUS = r"""
+$script:posted = $null
+function netsh { }
+function Invoke-WebRequest {
+    [CmdletBinding()] param($Uri, $Method, $ContentType, $Body, $TimeoutSec, [switch]$UseBasicParsing)
+    $script:posted = ConvertFrom-Json $Body
+}
+"""
+
+
+def _status(tmp_path, phy, sims, adapters, ips=()):
+    """Run the real Send-Status and return the payload it posted."""
+    body = (PRELUDE_STATUS
+            + "$script:web_server = 'on'\n$script:server_url = 'https://example.invalid'\n"
+            + "$hostname = 'h'\n$script:simulation_id = 's1'\n"
+            + f"$script:sim_phy = '{phy}'\n"
+            + "".join(f"$script:{s} = 'on'\n" for s in sims)
+            + "Send-Status -Iteration 0\n")
+    out = _run(tmp_path, body + _emit("posted = $script:posted"),
+               adapters=adapters, ips=ips)
+    return out["posted"]
+
+
+@pytest.mark.parametrize("phy,adapters,ips,ready", [
+    ("ethernet", [_adapter("Ethernet", 1, **ETH)], [], True),
+    ("ethernet", [_adapter("Ethernet", 1, status="Disconnected", **ETH)], [], True),
+    ("wireless", [_adapter("Wi-Fi", 2, **WIFI)], [_ip(2, APIPA)], True),
+    ("ethernet", [_adapter("Ethernet", 1, **ETH)], [_ip(1, APIPA)], False),
+    ("ethernet", [_adapter("Wi-Fi", 2, **WIFI)], [], False),
+    ("wireless", [_adapter("Ethernet", 1, **ETH)], [], False),
+    ("ethernet", [], [], False),
+])
+def test_status_reports_readiness_and_gates_active(tmp_path, phy, adapters, ips, ready):
+    """Send-Status reports a bool ready flag and lists configured-on sims only when ready."""
+    posted = _status(tmp_path, phy, ["dns_fail", "auth_fail"], adapters, ips)
+    assert posted["config"]["sim_transport_ready"] is ready
+    assert posted["config"]["dns_fail"] == "on" and posted["config"]["auth_fail"] == "on"
+    assert posted["config"]["sim_phy"] == phy
+    if ready:
+        assert sorted(posted["active_simulations"]) == ["auth_fail", "dns_fail"]
+    else:
+        assert posted["active_simulations"] == []
+
+
+def test_status_adapters_carry_is_management_for_the_hub(tmp_path):
+    """The posted adapter inventory carries the additive is_management boolean."""
+    posted = _status(tmp_path, "ethernet", [], [_adapter("Ethernet", 1, **ETH)], [_ip(1, APIPA)])
+    adapter = posted["adapters"][0]
+    assert adapter["media_type"] == "wired"
+    assert adapter["is_management"] is True
+
+
+def test_outer_guard_blocks_missing_transport_before_connect():
+    """Source wiring: the outer guard covers unknown or missing hardware before any Wi-Fi work."""
+    text = (WINDOWS / "simulation.ps1").read_text(encoding="utf-8")
+    guard = text.index("-not (Test-SimTransportAvailable)")
+    connect = text.index("[void](Connect-Wifi)")
+    assert guard < connect
+    assert "Start-Sleep -Seconds 60" in text[guard:guard + 400]
+
+
+def test_inner_loop_rechecks_transport_before_gateway_and_connect():
+    """Source wiring: the inner loop rechecks after the rapid update, before gateway or connect work."""
+    text = (WINDOWS / "simulation.ps1").read_text(encoding="utf-8")
+    rapid = text.index(". 'C:\\Scripts\\update.ps1'", text.index("for ($z = 1"))
+    recheck = text.index("if (-not (Test-SimTransportAvailable))", rapid)
+    gateway = text.index("$gateway = Get-DefaultGateway", rapid)
+    assert rapid < recheck < gateway
+    window = text[recheck:recheck + 400]
+    assert "Send-Status" in window and "Start-Sleep -Seconds 10" in window and "break" in window
+    # Both caller globals are reselected after the successful check and before gateway work.
+    reselect = text[recheck:gateway]
+    assert "$wladapter = Get-WifiAdapter" in reselect and "$eadapter = Get-EthernetAdapter" in reselect

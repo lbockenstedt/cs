@@ -319,3 +319,87 @@ def test_apipa_only_default_iface_stays_unknown(host):
     host.link("enx1")
     host.default("enx1", addr="169.254.4.4/16")
     assert host.phy() == "unknown"
+
+
+# --- Transport readiness (sim_transport_available) and is_management ----------
+
+def _transport(host, phy_assign, extra=""):
+    """Run sim_transport_available for a given sim_phy; return (rc, stdout)."""
+    out = host.run(f'sim_phy="{phy_assign}"; {extra} sim_transport_available; printf "rc=%s" "$?"')
+    return int(out.split("rc=")[-1]), out
+
+
+@pytest.mark.parametrize("apipa", ["169.253.10.4/16", "169.254.10.4/16"])
+def test_ethernet_sim_with_only_management_wired_is_unavailable(host, apipa):
+    """A wired management NIC (169.253/169.254) is not usable transport; inventory marks it management."""
+    host.nic("eth0")
+    host.link("eth0")
+    host.addr("eth0", apipa)
+    rc, _ = _transport(host, "ethernet")
+    assert rc == 1
+    by_name = {a["name"]: a for a in host.inventory()}
+    assert by_name["eth0"]["media_type"] == "wired"
+    assert by_name["eth0"]["is_management"] is True
+
+
+def test_wireless_sim_with_only_wired_hardware_is_unavailable(host):
+    """A wireless sim with only wired hardware has no radio transport."""
+    host.nic("eth0")
+    host.link("eth0")
+    host.addr("eth0", "10.0.0.5/24")
+    rc, _ = _transport(host, "wireless")
+    assert rc == 1
+
+
+def test_ethernet_sim_with_only_wireless_hardware_is_unavailable(host):
+    """An ethernet sim with only a radio has no wired transport."""
+    host.nic("wlp2s0", wireless=True, phy80211=True)
+    host.link("wlp2s0")
+    host.addr("wlp2s0", "10.0.0.6/24")
+    rc, _ = _transport(host, "ethernet")
+    assert rc == 1
+
+
+@pytest.mark.parametrize("phy_assign", ["unknown", "", "bogus"])
+def test_unknown_or_invalid_sim_phy_is_unavailable_even_with_hardware(host, phy_assign):
+    """Unknown, empty or invalid sim_phy is unavailable even when both radios are present."""
+    host.nic("eth0")
+    host.link("eth0")
+    host.addr("eth0", "10.0.0.5/24")
+    host.nic("wlp2s0", wireless=True, phy80211=True)
+    host.link("wlp2s0")
+    rc, _ = _transport(host, phy_assign)
+    assert rc == 1
+
+
+@pytest.mark.parametrize("phy_assign,name,nic_kwargs", [
+    ("ethernet", "eth0", {}),
+    ("wireless", "wlp2s0", {"wireless": True, "phy80211": True}),
+])
+def test_matching_physical_interface_without_address_is_available(host, phy_assign, name, nic_kwargs):
+    """Presence only: a matching interface with no address or default route is available."""
+    host.nic(name, **nic_kwargs)
+    host.link(name)
+    rc, _ = _transport(host, phy_assign)
+    assert rc == 0
+
+
+def test_wireless_with_link_local_address_stays_available_and_not_management(host):
+    """Wireless 169.254 is recovery transport: available, and inventory is_management false."""
+    host.nic("wlp2s0", wireless=True, phy80211=True)
+    host.link("wlp2s0")
+    host.addr("wlp2s0", "169.254.10.4/16")
+    rc, _ = _transport(host, "wireless")
+    assert rc == 0
+    by_name = {a["name"]: a for a in host.inventory()}
+    assert by_name["wlp2s0"]["media_type"] == "wireless"
+    assert by_name["wlp2s0"]["is_management"] is False
+
+
+def test_transport_check_keeps_caller_globals_unchanged(host):
+    """The check uses local selector globals; a caller's wladapter/eadapter are left alone."""
+    host.nic("wlp2s0", wireless=True, phy80211=True)
+    host.link("wlp2s0")
+    out = host.run('sim_phy=wireless; wladapter=keep-radio; eadapter=keep-wire; '
+                   'sim_transport_available; printf "rc=%s w=%s e=%s" "$?" "$wladapter" "$eadapter"')
+    assert out == "rc=0 w=keep-radio e=keep-wire"

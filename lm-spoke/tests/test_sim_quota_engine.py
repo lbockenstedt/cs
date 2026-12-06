@@ -1659,3 +1659,98 @@ def test_retained_holder_released_when_transport_turns_unknown_or_wrong_media(
     del spoke.registry.clients["c1"]
     _run(eng.reconcile())
     assert set(eng._ledger["alert:A:MIA"]["clients"]) == {"c0"}
+
+
+WIRED_HINT_BOTH = [{"name": "eth0", "media_type": "wired", "is_management": False},
+                   {"name": "wlan0", "media_type": "wireless", "is_management": False}]
+MGMT_ONLY_WIRED = [{"name": "eth0", "media_type": "wired", "is_management": True}]
+
+
+ABSENT = object()  # the sim_transport_ready key is missing (a pre-readiness payload)
+
+
+def _usb_holder(host, adapters, ready=True, hint="wired", last_seen=None):
+    """A client whose USB hint and readiness are reported as the heartbeat would send them."""
+    flags = {"usb_sim_phy": hint}
+    if ready is not ABSENT:
+        flags["sim_transport_ready"] = ready
+    c = _client(host, "MIA", adapters=adapters, sim_flags=flags)
+    if last_seen is not None:
+        c["last_seen"] = last_seen
+    return c
+
+
+def _set_ready(client, ready):
+    """Set or drop the readiness key, as a fresh heartbeat would."""
+    if ready is ABSENT:
+        client["config"].pop("sim_transport_ready", None)
+    else:
+        client["config"]["sim_transport_ready"] = ready
+
+
+@pytest.mark.parametrize("ready", [True, ABSENT], ids=["ready-field", "legacy-no-field"])
+@pytest.mark.parametrize("sim_id", ["dns_fail", "port_flap"])
+@pytest.mark.parametrize("gone_last_seen", [None, "offline_grace"])
+def test_retained_holder_releases_when_dongle_unplugs_then_healthy_replacement_retakes(
+        tmp_path, gone_last_seen, sim_id, ready):
+    """c0 holds a wired quota; its dongle unplugs (management-only) and it is released even while online or in offline grace.
+
+    The unplug is seen through inventory alone in the legacy variant, so the
+    valid-hint rule is what releases it there.
+    """
+    c0 = _usb_holder("c0", WIRED_HINT_BOTH, ready=ready)
+    c1 = _usb_holder("c1", WIRED_HINT_BOTH, ready=ready)
+    clients = {"c0": c0, "c1": c1}
+    spoke = _FakeSpoke(clients, [{"alert_id": "A", "sim_id": sim_id, "count": 1, "site": "MIA", "enabled": True}], tmp_path)
+    spoke.registry = _ProvRegistry(clients)
+    eng = SimQuotaEngine(spoke)
+    _run(eng.reconcile())
+    assert list(eng._ledger["alert:A:MIA"]["clients"]) == ["c0"]
+
+    # Dongle unplug: c0 keeps reporting, but only its management NIC is left.
+    spoke.registry.clients["c0"]["adapters"] = MGMT_ONLY_WIRED
+    _set_ready(spoke.registry.clients["c0"], False if ready is True else ABSENT)
+    if gone_last_seen == "offline_grace":
+        spoke.registry.clients["c0"]["last_seen"] = _offline_recently()
+    _run(eng.reconcile())
+    assert "c0" not in eng._ledger["alert:A:MIA"]["clients"]
+    assert list(eng._ledger["alert:A:MIA"]["clients"]) == ["c1"]
+    assert not eng._has_sim_on(spoke.registry.get("c0"), sim_id)
+
+    # c1 unplugs too; c0 is reattached with a matching wired adapter and retakes the quota.
+    spoke.registry.clients["c1"]["adapters"] = MGMT_ONLY_WIRED
+    _set_ready(spoke.registry.clients["c1"], False if ready is True else ABSENT)
+    spoke.registry.clients["c0"]["adapters"] = WIRED_HINT_BOTH
+    _set_ready(spoke.registry.clients["c0"], ready)
+    spoke.registry.clients["c0"]["last_seen"] = time.time()
+    _run(eng.reconcile())
+    assert list(eng._ledger["alert:A:MIA"]["clients"]) == ["c0"]
+
+
+
+def test_retained_holder_with_readiness_false_is_released_despite_good_inventory(tmp_path):
+    """Readiness false releases a retained holder even when its wired inventory still matches."""
+    c0 = _usb_holder("c0", WIRED_HINT_BOTH)
+    clients = {"c0": c0}
+    spoke = _FakeSpoke(clients, [{"alert_id": "A", "sim_id": "port_flap", "count": 1, "site": "MIA", "enabled": True}], tmp_path)
+    spoke.registry = _ProvRegistry(clients)
+    eng = SimQuotaEngine(spoke)
+    _run(eng.reconcile())
+    assert list(eng._ledger["alert:A:MIA"]["clients"]) == ["c0"]
+    spoke.registry.clients["c0"]["config"]["sim_transport_ready"] = False
+    _run(eng.reconcile())
+    assert eng._ledger["alert:A:MIA"]["clients"] == {}
+
+
+def test_initial_allocation_blocked_on_missing_matching_adapter(tmp_path):
+    """A wired port_flap quota never picks a client whose only adapter is wireless or management."""
+    clients = {
+        "wifi_only": _usb_holder("wifi_only", [{"name": "wlan0", "media_type": "wireless", "is_management": False}]),
+        "mgmt_only": _usb_holder("mgmt_only", MGMT_ONLY_WIRED),
+    }
+    spoke = _FakeSpoke(clients, [{"alert_id": "A", "sim_id": "port_flap", "count": 1, "site": "MIA", "enabled": True}], tmp_path)
+    spoke.registry = _ProvRegistry(clients)
+    eng = SimQuotaEngine(spoke)
+    actions = _run(eng.reconcile())
+    assert actions["assigned"] == 0
+    assert "alert:A:MIA" not in eng._ledger or eng._ledger["alert:A:MIA"]["clients"] == {}

@@ -175,6 +175,19 @@ function Test-ManagementAdapter {
     if ($null -eq $Adapter) { return $false }
     return ((Get-AdapterMediaType -Adapter $Adapter) -eq 'ethernet' -and (Test-ApipaAdapter -Adapter $Adapter))
 }
+
+# Test-SimTransportAvailable — presence-only readiness for the current sim_phy, the same
+# rule as the Linux sim_transport_available helper. wireless needs a non-empty
+# Get-WlanAdapter, ethernet a non-empty Get-EthAdapter; any other phy (unknown or
+# invalid) is unavailable. It reads $script:sim_phy and changes no state: the selectors
+# return names only. No carrier, DHCP, gateway, route or enabled-state checks.
+function Test-SimTransportAvailable {
+    switch ($script:sim_phy) {
+        'wireless' { return [bool](Get-WlanAdapter) }
+        'ethernet' { return [bool](Get-EthAdapter) }
+        default { return $false }
+    }
+}
 function Get-DefaultRouteIfIndex {
     $r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
          Where-Object { $_.NextHop -and $_.NextHop -ne '0.0.0.0' } |

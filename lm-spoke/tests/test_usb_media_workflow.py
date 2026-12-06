@@ -349,3 +349,98 @@ def test_registry_report_without_hint_clears_stale_hint(tmp_path):
     assert hinted_media == {"wired"}
     assert "usb_sim_phy" not in cleared_cfg
     assert cleared_media == {"wired", "wireless"}
+
+
+# ── Readiness and management-adapter gate (T3 / standard transport split) ──
+# is_management marks a wired 169.253/169.254 APIPA management NIC. It is never
+# sim media. sim_transport_ready is the client's own readiness verdict: only a
+# strict JSON true lets it run standard sims; any other value fails closed.
+
+WIRED_MGMT = [{"name": "eth0", "media_type": "wired", "is_management": True}]
+BOTH_MGMT_WIRED = [{"name": "eth0", "media_type": "wired", "is_management": True},
+                   {"name": "wlan0", "media_type": "wireless", "is_management": False}]
+
+
+def test_management_only_wired_inventory_is_not_media():
+    """A wired management NIC never counts as wired sim media, even with a wired hint."""
+    eng = _engine()
+    c = _client(WIRED_MGMT, {"usb_sim_phy": "wired"})
+    assert eng._client_media(c) == set()
+    assert eng._media_ok(c, "port_flap") is False
+    assert eng._media_ok(c, "dns_fail") is False
+
+
+def test_dual_adapter_management_wired_keeps_wireless_hint_working():
+    """Dual adapters: the management wired NIC is excluded; the wireless hint still runs."""
+    eng = _engine()
+    c = _client(BOTH_MGMT_WIRED, {"usb_sim_phy": "wireless"})
+    assert eng._client_media(c) == {"wireless"}
+    assert eng._media_ok(c, "assoc_fail") is True
+    assert eng._media_ok(c, "port_flap") is False
+
+
+def test_no_hint_management_wired_is_not_media_for_tagged_sims():
+    """Without a hint, a management-only wired NIC still cannot qualify a wired sim."""
+    eng = _engine()
+    c = _client(WIRED_MGMT, {})
+    assert eng._client_media(c) == set()
+    assert eng._media_ok(c, "port_flap") is False
+    assert eng._media_ok(c, "dns_fail") is True
+
+
+@pytest.mark.parametrize("ready", [False, None, "true", 1, "yes", [True], {"ok": True}, 0])
+@pytest.mark.parametrize("sim_id", ["dns_fail", "port_flap", ""])
+def test_readiness_not_strict_true_blocks_every_quota(ready, sim_id):
+    """Anything but JSON true fails closed for every quota, even with good inventory."""
+    eng = _engine()
+    c = _client(BOTH, {"usb_sim_phy": "wired", "sim_transport_ready": ready})
+    assert eng._media_ok(c, sim_id) is False
+
+
+@pytest.mark.parametrize("sim_id", ["dns_fail", "port_flap", ""])
+def test_readiness_false_is_not_overridden_by_good_inventory(sim_id):
+    """Readiness false wins over a valid hint with matching adapters."""
+    eng = _engine()
+    c = _client(BOTH, {"usb_sim_phy": "wired", "sim_transport_ready": False})
+    assert eng._media_ok(c, sim_id) is False
+
+
+@pytest.mark.parametrize("sim_id", ["dns_fail", "port_flap", "assoc_fail", ""])
+@pytest.mark.parametrize("adapters", [WIRELESS_ONLY, WIRED_MGMT])
+def test_readiness_true_never_overrides_missing_or_management_inventory(sim_id, adapters):
+    """Readiness true cannot override a valid hint whose matching media is missing or management-only."""
+    eng = _engine()
+    c = _client(adapters, {"usb_sim_phy": "wired", "sim_transport_ready": True})
+    assert eng._media_ok(c, sim_id) is False
+
+
+def test_readiness_true_with_matching_hint_qualifies():
+    """A strict true readiness with a matching non-management adapter keeps the old result."""
+    eng = _engine()
+    c = _client(BOTH, {"usb_sim_phy": "wired", "sim_transport_ready": True})
+    assert eng._media_ok(c, "dns_fail") is True
+    assert eng._media_ok(c, "port_flap") is True
+    assert eng._media_ok(c, "assoc_fail") is False
+
+
+def test_missing_readiness_field_keeps_legacy_behaviour():
+    """An old payload with no readiness field keeps the legacy hint/inventory behaviour."""
+    eng = _engine()
+    c = _client(BOTH, {"usb_sim_phy": "wired"})
+    assert "sim_transport_ready" not in c["config"]
+    assert eng._media_ok(c, "port_flap") is True
+    assert eng._media_ok(c, "assoc_fail") is False
+
+
+def test_old_payload_with_valid_hint_still_requires_matching_inventory():
+    """A pre-readiness payload with a valid hint and no matching media still fails closed."""
+    eng = _engine()
+    assert eng._media_ok(_client(WIRELESS_ONLY, {"usb_sim_phy": "wired"}), "dns_fail") is False
+    assert eng._media_ok(_client(WIRED_MGMT, {"usb_sim_phy": "wired"}), "dns_fail") is False
+
+
+def test_readiness_without_hint_is_strict_but_does_not_need_inventory():
+    """Readiness true with no hint keeps the media-agnostic presence/any path."""
+    eng = _engine()
+    assert eng._media_ok(_client([], {"sim_transport_ready": True}), "dns_fail") is True
+    assert eng._media_ok(_client([], {"sim_transport_ready": "true"}), "dns_fail") is False
