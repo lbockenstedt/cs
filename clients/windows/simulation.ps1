@@ -120,6 +120,11 @@ function Send-Status {
         # Fresh transport readiness (presence only). Only a ready transport reports standard
         # sims as active; the configured-on flags stay in config for diagnostics.
         $transportReady = [bool](Test-SimTransportAvailable)
+        # Not ready: stop the standard workers BEFORE publishing the false status. A stop
+        # that leaves workers running is reported in the payload's errors.
+        if (-not $transportReady -and -not (Stop-StandardSims -ScriptRoot $scriptRoot)) {
+            $script:statusErrors = @($script:statusErrors) + 'standard sims still running after stop'
+        }
         $activeSimulations = @()
         foreach ($name in @('dns_fail','dns_latency','collab','iperf','download','www_traffic','www_discover','rogue_dns','rogue_dns_burst','ping_test','ssidpw_fail','auth_fail','mac_auth_fail','dhcp_fail','client_offline')) {
             if ($transportReady -and (Get-Variable -Name $name -Scope Script -ValueOnly -ErrorAction SilentlyContinue) -eq 'on') {
@@ -358,14 +363,27 @@ function Clear-WifiMacSpoof {
 function Test-ScriptRunning {
     param([string]$ScriptName)
 
-    return [bool](Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like "*${ScriptName}*" } |
-        Select-Object -First 1)
+    # Exact-path check: running means a standard worker for this script under $scriptRoot.
+    # If the process snapshot itself fails, report running, so nothing is relaunched blind.
+    try {
+        return [bool](@(Get-StandardSimTree -ScriptRoot $scriptRoot -OnlyScript $ScriptName) | Select-Object -First 1)
+    } catch {
+        Write-SimDebug "Cannot inspect $ScriptName workers; skipping launch: $($_.Exception.Message)"
+        return $true
+    }
 }
 
 function Run-Simulation {
     param([string]$ScriptName)
 
+    # Launch guard first: with no matching transport, start nothing (before any process
+    # check or Start-Process) and stop workers still running, in case the hardware went
+    # away since the last gate.
+    $transportReady = [bool](Test-SimTransportAvailable)
+    if (-not $transportReady) {
+        Stop-StandardSims -ScriptRoot $scriptRoot | Out-Null
+        return
+    }
     $scriptPath = Join-Path $scriptRoot $ScriptName
     if (-not (Test-Path -LiteralPath $scriptPath)) {
         return
@@ -429,16 +447,24 @@ function Apply-UserOverrides {
     }
 }
 
-# Windows manual addressing persists across reboot. Recover before connecting,
-# even if the sim flag is now off; never interrupt a still-running instance.
-if ((Test-Path 'C:\Scripts\rogue_dns.ps1') -and -not (Test-ScriptRunning -ScriptName 'rogue_dns.ps1')) {
-    & 'C:\Scripts\rogue_dns.ps1' -RestoreOnly
-}
-if ((Test-Path 'C:\Scripts\rogue_dns_burst.ps1') -and -not (Test-ScriptRunning -ScriptName 'rogue_dns_burst.ps1')) {
-    & 'C:\Scripts\rogue_dns_burst.ps1' -RestoreOnly
+# Windows manual addressing persists across reboot, and a forced stop can skip the
+# rollback. Recover on EVERY outer pass, before the transport and connection gates,
+# even if the sim flag is now off; never interrupt a still-running instance. A failure
+# is logged and the saved state stays for the next pass.
+function Restore-RogueDnsState {
+    foreach ($name in @('rogue_dns.ps1', 'rogue_dns_burst.ps1')) {
+        $path = Join-Path $scriptRoot $name
+        if (-not (Test-Path -LiteralPath $path) -or (Test-ScriptRunning -ScriptName $name)) { continue }
+        try {
+            & $path -RestoreOnly
+        } catch {
+            Write-SimDebug "$name -RestoreOnly failed; saved state kept, retrying next pass: $($_.Exception.Message)"
+        }
+    }
 }
 
 while ($true) {
+    Restore-RogueDnsState
     $global:iniConfig = Parse-IniFile 'C:\Scripts\simulation.conf'
 
     $script:username = Get-SimUsername
@@ -565,6 +591,7 @@ while ($true) {
     $script:sim_phy = Get-EffectiveSimPhy -Current $script:sim_phy
     if ($script:sim_phy -eq 'unknown' -or -not (Test-SimTransportAvailable)) {
         Write-SimDebug "ERROR: sim_phy '$rawPhy' is unresolved or has no matching transport hardware; skipping this iteration"
+        Stop-StandardSims -ScriptRoot $scriptRoot | Out-Null
         Send-Status -Iteration 0
         Start-Sleep -Seconds 60
         continue
@@ -655,6 +682,7 @@ while ($true) {
             # A lost or unmatched adapter reports, pauses and breaks to the outer retry.
             if (-not (Test-SimTransportAvailable)) {
                 Write-SimDebug "standard transport lost (sim_phy=$($script:sim_phy)); pausing standard sims"
+                Stop-StandardSims -ScriptRoot $scriptRoot | Out-Null
                 Send-Status -Iteration $z
                 Start-Sleep -Seconds 10
                 break
@@ -833,7 +861,7 @@ while ($true) {
     Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\Scripts\apt_update.ps1') -WindowStyle Hidden | Out-Null
 
     # Foreground lifecycle window, deliberately not a Run-Simulation traffic job.
-    if ($script:client_offline -eq 'on' -and $script:kill_switch -ne 'on' -and -not (Test-ScriptRunning -ScriptName 'client_offline.ps1')) {
+    if ($script:client_offline -eq 'on' -and $script:kill_switch -ne 'on' -and (Test-SimTransportAvailable) -and -not (Test-ScriptRunning -ScriptName 'client_offline.ps1')) {
         & 'C:\Scripts\client_offline.ps1' $script:sim_phy
     }
 

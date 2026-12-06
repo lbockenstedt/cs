@@ -269,9 +269,14 @@ sys.stdout.write(json.dumps(d))' 2>/dev/null)
         [[ "$mac_auth_fail" == "on" ]] && active_sims+=("mac_auth_fail")
         # Fresh transport readiness (presence only). An unready transport claims no
         # active sims; the configured flags stay in config for diagnostics.
-        local transport_ready=false transport_json=false
+        local transport_ready=false transport_json=false stop_errors="[]"
         if sim_transport_available; then transport_ready=true; transport_json=true; fi
-        if [[ "$transport_ready" != true ]]; then active_sims=(); fi
+        if [[ "$transport_ready" != true ]]; then
+          # Stop standard workers before this unavailable report. A stop that leaves a
+          # worker running is surfaced in the payload's errors, not silently dropped.
+          active_sims=()
+          stop_standard_sims || stop_errors='["standard sims still running after stop"]'
+        fi
         if [[ ${#active_sims[@]} -gt 0 ]]; then
           active_sims_json=$(printf '"%s",' "${active_sims[@]}" | sed 's/,$//')
           active_sims_json="[$active_sims_json]"
@@ -300,7 +305,7 @@ sys.stdout.write(json.dumps(d))' 2>/dev/null)
             \"ssid\": \"$ssid\",
             \"wsite\": \"$wsite\"
           },
-          \"errors\": [],
+          \"errors\": $stop_errors,
           \"adapters\": ${adapters_json:-[]}
         }"
       fi

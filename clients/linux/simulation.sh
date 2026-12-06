@@ -195,6 +195,22 @@ _rsleep() {
   sleep $(( base + RANDOM % (base + 1) ))
 }
 
+# Roll back a saved static address left by a rogue DNS sim that was force-stopped
+# (a stop's KILL can land mid-restore). The sims' own --restore-only mode does the
+# work; it never starts a simulation. Runs every outer pass BEFORE the readiness and
+# connection gates, even when the sim flag is now off, and never while that sim's
+# worker is still running. A failure is logged and the saved state stays for the next
+# pass; nothing is reported as restored.
+recover_rogue_dns_state() {
+ local script dir
+ dir=$(_standard_sim_dir)
+ for script in rogue_dns.sh rogue_dns_burst.sh; do
+  [[ -f "$dir/$script" ]] || continue
+  standard_sim_running "$script" && continue
+  bash "$dir/$script" --restore-only >> "$dir/sim.log" 2>&1 \
+   || echo "$script: restore-only failed; saved state kept, retrying next pass" | tee -a ${LOG_FILE}
+ done
+}
 # Announce which build is running (own version= + CI-maintained deploy VERSION).
 # Re-prints on every self-re-exec, so the terminal always shows the live build.
 sim_version_banner simulation.sh "$version"
@@ -210,6 +226,7 @@ while true; do
     _sim_reload=0
   fi
   init_simulation_context
+  recover_rogue_dns_state
   #------------------------------------------------------------
   # Randomized auto-reboot — schedule ONCE per boot.
   # reboot_schedule ([simulation], MINUTES) is the base; add a uniform 0-599min
@@ -539,6 +556,15 @@ report_error() {
 
 report_status() {
   local iteration="${1:-${z:-0}}"
+  # Fresh transport readiness (presence only, via the shared helper), computed first
+  # so a not-ready transport stops its standard workers BEFORE the status is written.
+  # A stop that leaves workers running is surfaced in the published errors.
+  local transport_ready=false transport_json=false
+  if sim_transport_available; then
+    transport_ready=true; transport_json=true
+  elif ! stop_standard_sims; then
+    error_log+=("standard sims still running after stop")
+  fi
   [[ "${web_server:-off}" != "on" ]] && return 0
   [[ -z "${server_url:-}" ]] && return 0
   local connected_ssid sim_ip gateway_json=false first=true active_simulations=""
@@ -553,11 +579,7 @@ report_status() {
   # (its heartbeat rides a separate backend network, so absence here ≠ offline).
   sim_ip=$(ip -4 -o route get 1.1.1.1 2>/dev/null | grep -oP 'src \K\S+' | head -n1)
   [[ "${gateway_reachable:-}" == "true" ]] && gateway_json=true
-  # Fresh transport readiness (presence only, via the shared helper). Only a
-  # ready transport reports standard sims as active; the configured-on flags
-  # stay in config for diagnostics and recovery.
-  local transport_ready=false transport_json=false
-  if sim_transport_available; then transport_ready=true; transport_json=true; fi
+  # Readiness is computed at the top of report_status; actives below follow transport_ready.
   for sim in dns_fail dns_latency assoc_fail port_flap iperf download www_traffic www_discover rogue_dns rogue_dns_burst ping_test ssidpw_fail auth_fail mac_auth_fail dhcp_fail collab client_offline; do
     if [[ "${!sim}" == "on" && "$transport_ready" == true ]]; then
       [[ $first == true ]] && first=false || active_simulations+=","
@@ -631,10 +653,25 @@ _run_apt_once() {
 #------------------------------------------------------------
 #Run simulation scripts
 #------------------------------------------------------------
+# Own each scheduled browser request separately, preserving the existing five
+# requests per cycle while making its whole session eligible for transport cleanup.
+run_www_traffic() {
+ local dir
+ dir=$(_standard_sim_dir)
+ sim_transport_available || { stop_standard_sims; return 1; }
+ setsid nohup bash "$dir/www_traffic.sh" "$1" >> "$dir/sim.log" 2>&1 &
+}
+
 run_simulation() {
  local script=$1
  local sleep_time=$2
- if [ -f "/usr/local/scripts/$script" ]; then
+ local dir
+ dir=$(_standard_sim_dir)
+ # Launch guard first: with no matching transport, start nothing (no process check,
+ # no launch) and stop any workers still running, in case the hardware went away
+ # since the last gate.
+ sim_transport_available || { stop_standard_sims; return 1; }
+ if [ -f "$dir/$script" ]; then
   # Single-instance, NON-DESTRUCTIVE: if a copy of THIS sim is already running,
   # leave it running and just take the inter-sim pause. run_simulation fires every
   # inner-loop pass (~30s), but a sim's burst runs far longer (dns_fail_duration=
@@ -642,13 +679,16 @@ run_simulation() {
   # burst into ~30s fragments and dropped fleet DNS volume below the controller's
   # alert threshold (~200 failures/5min) — the DNS alert stopped firing. Skip-if-
   # running lets the burst run to completion while still preventing the 10-15x
-  # stacking that pegged CPU. Match the exact script PATH so dns_fail.sh never
-  # matches dns_latency.sh; `pgrep -f` matches the launched `bash <path>` line
-  # (not run_simulation, whose cmdline is simulation.sh, nor tee's).
-  if pgrep -f "/usr/local/scripts/$script" >/dev/null 2>&1; then
+  # stacking that pegged CPU. standard_sim_running matches the EXACT script path
+  # (bash <dir>/<name>), so dns_fail.sh never matches dns_latency.sh or another copy.
+  if standard_sim_running "$script"; then
     _rsleep "$sleep_time"
     return
   fi
+  # Each worker starts in its OWN session (setsid), so stop_standard_sims can find
+  # every member of it, including a process that moved to its own process group.
+  # The DNS wrapper execs the worker, so the exact-path worker is the session leader
+  # and its tee (process substitution) is a child in the same session.
   case "$script" in
     dns_fail.sh|dns_latency.sh)
       # DNS sims: surface each fire-and-forget dig on the LIVE console (this
@@ -657,15 +697,17 @@ run_simulation() {
       # so it won't hijack output to nohup.out; when the sim's burst finishes and
       # it exits, the pipe EOFs and tee exits — no orphan. Other sims stay quiet
       # in the log only.
-      nohup bash "/usr/local/scripts/$script" 2>&1 | tee -a /usr/local/scripts/sim.log &
+      # The wrapper EXECs nohup+bash, so the exact-path worker keeps its PID and is the
+      # session leader itself; the tee is its child inside that same session.
+      setsid bash -c 'exec nohup bash "$1" > >(tee -a "$2") 2>&1' _ "$dir/$script" "$dir/sim.log" &
       ;;
     dhcp_fail.sh)
       # Pass the parent's resolved PHY so the child picks the same radio/wire the
       # parent certified (its own name grep chose Wi-Fi first). Unknown fails closed.
-      nohup bash "/usr/local/scripts/$script" "--phy=${sim_phy:-unknown}" >> /usr/local/scripts/sim.log 2>&1 &
+      setsid nohup bash "$dir/$script" "--phy=${sim_phy:-unknown}" >> "$dir/sim.log" 2>&1 &
       ;;
     *)
-      nohup bash "/usr/local/scripts/$script" >> /usr/local/scripts/sim.log 2>&1 &
+      setsid nohup bash "$dir/$script" >> "$dir/sim.log" 2>&1 &
       ;;
   esac
   _rsleep "$sleep_time"
@@ -711,6 +753,9 @@ fi
 # outer loop. The T3 branch above has already run for T3 hosts.
 if ! sim_transport_available; then
   echo "standard transport unavailable (sim_phy=${sim_phy:-unknown}, no matching hardware) — no standard sims" | tee -a ${LOG_FILE}
+  # Stop running workers before the not-ready status is published (report_status
+  # also stops, so this is the explicit gate ordering).
+  stop_standard_sims
   report_status 0
   _isleep 10
   continue
@@ -797,7 +842,7 @@ if [ "$kill_switch" != "on" ]; then
  # the first iteration. The page just generates a request for stats — it does
  # nothing with the content and may hang; all instances are killed at loop end.
  declare -a _www_iters=()
- if [[ "$www_traffic" == "on" ]] || { [[ "$rogue_dns" == "on" ]] && ! pgrep -f '[r]ogue_dns.sh' >/dev/null; }; then
+ if [[ "$www_traffic" == "on" ]] || { [[ "$rogue_dns" == "on" ]] && ! standard_sim_running rogue_dns.sh; }; then
   for (( _wi=0; _wi<5; _wi++ )); do
    _www_iters+=("$(( 1 + RANDOM % 100 ))")
   done
@@ -858,6 +903,7 @@ if [ "$kill_switch" != "on" ]; then
   # a lost or unmatched adapter reports, pauses and breaks to the outer retry.
   if ! sim_transport_available; then
     echo "standard transport lost (sim_phy=${sim_phy:-unknown}) — pausing standard sims" | tee -a ${LOG_FILE}
+    stop_standard_sims
     report_status $z
     _isleep 10
     break
@@ -1075,7 +1121,7 @@ if [ "$kill_switch" != "on" ]; then
    #------------------------------------------------------------
    #Running WWW Traffic Simulation
    #------------------------------------------------------------
-    if { [[ "$www_traffic" == "on" ]] || { [[ "$rogue_dns" == "on" ]] && ! pgrep -f '[r]ogue_dns.sh' >/dev/null; }; } && [[ " ${_www_iters[*]} " == *" $z "* ]]; then
+    if { [[ "$www_traffic" == "on" ]] || { [[ "$rogue_dns" == "on" ]] && ! standard_sim_running rogue_dns.sh; }; } && [[ " ${_www_iters[*]} " == *" $z "* ]]; then
      echo Running WWW Traffic simulation | tee -a ${LOG_FILE}
      wwwfile=($(< /usr/local/scripts/websites.txt))
      if [[ ${#wwwfile[@]} -eq 0 ]]; then
@@ -1089,15 +1135,7 @@ if [ "$kill_switch" != "on" ]; then
      echo Simulation Load: $sim_load | tee -a ${LOG_FILE}
      echo Website: $url | tee -a ${LOG_FILE}
      echo ------------------------------| tee -a ${LOG_FILE}
-     # cpulimit is installed by apt_update.sh, which runs at the END of the outer
-     # loop — so on a fresh box it may not be present yet on the first cycle. Fall
-     # back to a plain launch so the stats request always fires; the throttle is a
-     # nice-to-have, not required for the page to generate its request.
-     if command -v cpulimit >/dev/null 2>&1; then
-      cpulimit -l 10 -- firefox-esr --headless "$url" &
-     else
-      firefox-esr --headless "$url" >/dev/null 2>&1 &
-     fi
+     run_www_traffic "$url"
      fi
     fi
    #------------------------------------------------------------
@@ -1105,13 +1143,13 @@ if [ "$kill_switch" != "on" ]; then
    #------------------------------------------------------------
    #Running Rogue DNS simulation (async; pause is not a runtime timeout)
    #------------------------------------------------------------
-   if [[ "$rogue_dns" == "on" ]] && ! pgrep -f '[r]ogue_dns.sh' >/dev/null; then
+   if [[ "$rogue_dns" == "on" ]] && ! standard_sim_running rogue_dns.sh; then
     run_simulation "rogue_dns.sh" 0
    fi
    #------------------------------------------------------------
    #Running Rogue DNS Burst simulation (async; own state machine, single-instance by pgrep)
    #------------------------------------------------------------
-   if [[ "$rogue_dns_burst" == "on" ]] && ! pgrep -f '[r]ogue_dns_burst.sh' >/dev/null; then
+   if [[ "$rogue_dns_burst" == "on" ]] && ! standard_sim_running rogue_dns_burst.sh; then
     run_simulation "rogue_dns_burst.sh" 0
    fi
    #------------------------------------------------------------
@@ -1222,7 +1260,7 @@ _run_apt_once
 #------------------------------------------------------------
 # Foreground lifecycle window: wait on the child so USR1 can terminate it and
 # wait for its EXIT restoration before the outer loop reconnects. No agent stop.
-if [[ "${client_offline:-off}" == "on" && "${kill_switch:-off}" != "on" && "$_sim_reload" == 0 ]]; then
+if [[ "${client_offline:-off}" == "on" && "${kill_switch:-off}" != "on" && "$_sim_reload" == 0 ]] && sim_transport_available; then
   _offline_blocked=0
   for sim in dhcp_fail dns_fail assoc_fail port_flap ssidpw_fail auth_fail mac_auth_fail; do
     [[ "${!sim}" == "on" ]] && _offline_blocked=1

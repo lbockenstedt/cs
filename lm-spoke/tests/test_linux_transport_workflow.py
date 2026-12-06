@@ -463,6 +463,18 @@ def test_dashboard_fallback_suppresses_active_when_transport_not_ready(tmp_path)
     assert payload["adapters"] == json.loads(_ADAPTERS_STUB)
 
 
+def test_dashboard_fallback_keeps_valid_json_and_inventory_when_stop_fails(tmp_path):
+    """A stop that leaves workers running is surfaced in errors; the payload stays valid JSON with adapters."""
+    payload = _cache_worker_payload(
+        tmp_path, usb="wired", configured="wireless",
+        extra="sim_transport_available() { return 1; }\n"
+              "stop_standard_sims() { return 1; }\n"
+              f"detect_adapter_inventory() {{ adapters_json='{_ADAPTERS_STUB}'; }}\n")
+    assert payload["errors"] == ["standard sims still running after stop"]
+    assert payload["adapters"] == json.loads(_ADAPTERS_STUB)
+    assert payload["config"]["sim_transport_ready"] is False and payload["active_simulations"] == []
+
+
 def test_report_status_suppresses_active_and_reports_readiness_false(tmp_path):
     """report_status must not claim standard sims active when the transport is not ready."""
     status = tmp_path / "client-status.json"
@@ -609,6 +621,7 @@ _wifi_allowed() {{ return {wifi}; }}
 connect_wifi() {{ echo "CONNECT wl=$wladapter el=$eadapter"; }}
 ea_down() {{ echo EA_DOWN; }}
 sudo() {{ echo "SUDO $*"; }}
+stop_standard_sims() {{ echo STOP; }}
 {helpers}
 sim_phy="{phy}"; ssid=lab; ssidpw=pw; z=0; LOG_FILE=/dev/null
 {presets}
@@ -1007,17 +1020,19 @@ def test_parent_launches_dhcp_fail_with_its_resolved_phy(tmp_path, sim_phy_line,
     (scripts / "dhcp_fail.sh").write_text("")
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for name, text in {"nohup": LOG_ONLY_NOHUP, "pgrep": "#!/bin/bash\nexit 1\n"}.items():
+    for name, text in {"setsid": LOG_ONLY_NOHUP, "nohup": LOG_ONLY_NOHUP}.items():
         path = bindir / name
         path.write_text(text)
         path.chmod(0o755)
     calls = tmp_path / "calls.log"
     calls.write_text("")
-    fn = _run_simulation_source().replace("/usr/local/scripts/", f"{scripts}/")
-    body = sim_phy_line + fn + "\n_rsleep() { :; }\nrun_simulation dhcp_fail.sh 1\nwait\n"
+    fn = _run_simulation_source()
+    # run_simulation uses the shared launch helpers, so source common.sh and stub the gate.
+    body = (f'source "{LINUX}/common.sh"\nsim_transport_available() {{ return 0; }}\n'
+            + sim_phy_line + fn + "\n_rsleep() { :; }\nrun_simulation dhcp_fail.sh 1\nwait\n")
     result = subprocess.run(
         ["bash", "-c", body],
-        env={"PATH": f"{bindir}:/usr/bin:/bin", "CALLS": str(calls)},
+        env={"PATH": f"{bindir}:/usr/bin:/bin", "CALLS": str(calls), "_CS_SCRIPTS_DIR": str(scripts)},
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr

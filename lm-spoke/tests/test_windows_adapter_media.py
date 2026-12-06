@@ -40,6 +40,8 @@ $script:calls = New-Object System.Collections.ArrayList
 function Write-SimDebug { param([string]$Message) }
 function Write-SimLog { param([string]$Message) [void]$script:calls.Add('log') }
 function Start-Sleep { param($Seconds, $Milliseconds) }
+# The process-table stop is covered by test_standard_sim_lifecycle; here it is a no-op.
+function Stop-StandardSims { param($ScriptRoot) $true }
 function Get-TargetSsid { 'lab' }
 function Get-WifiStandard { '802.11ax' }
 function Connect-WifiPsk { [void]$script:calls.Add('connect'); $true }
@@ -499,6 +501,7 @@ def test_run_simulation_passes_resolved_phy_only_to_dhcp_fail(tmp_path):
     body = (_function(source, "Convert-ToSingleQuotedLiteral") + _function(source, "Run-Simulation")
             + "function Start-Process { param($FilePath, $ArgumentList, $WindowStyle)"
               " [void]$script:calls.Add([string]$ArgumentList[-1]) }\n"
+            + "function Test-SimTransportAvailable { $true }\n"
             + f"$scriptRoot = '{WINDOWS}'\n$script:sim_phy = 'ethernet'\n"
               "$script:ping_address = '10.0.0.1'\n$script:iperf_server = '10.0.0.2'\n"
               "Run-Simulation -ScriptName 'dhcp_fail.ps1'\n"

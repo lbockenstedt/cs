@@ -169,6 +169,133 @@ sim_transport_available() {
   esac
 }
 
+# Standard sim scripts this client launches from run_simulation (Linux). Basenames
+# only: launch, single-instance checks and stop all match the exact full path
+# <dir>/<name>, never a substring. client_offline and the T3/iot, update and agent scripts are not standard
+# sims and are never matched.
+STANDARD_SIM_SCRIPTS="dns_fail.sh dns_latency.sh dhcp_fail.sh collab.sh iperf.sh download.sh ping_test.sh www_traffic.sh www_discover.sh rogue_dns.sh rogue_dns_burst.sh"
+
+# Directory the standard sim scripts run from. Overridable so tests can use a tree.
+_standard_sim_dir() { printf '%s' "${_CS_SCRIPTS_DIR:-/usr/local/scripts}"; }
+
+# One snapshot of the process table, one line per process: "pid ppid sid args".
+_proc_snapshot() { ps -eo pid=,ppid=,sid=,args= 2>/dev/null; }
+
+# Print the PIDs of standard sim workers from the snapshot on stdin: a process whose
+# command line is exactly "bash <dir>/<name>" (optionally followed by arguments).
+# $2 limits the match to one basename; empty means every allowlisted script.
+_standard_sim_roots() {
+  awk -v dir="$1" -v only="${2:-}" -v allow="$STANDARD_SIM_SCRIPTS" '
+    BEGIN {
+      n = split(allow, names, " ")
+      for (i = 1; i <= n; i++) want[names[i]] = 1
+      if (only != "") { delete want; want[only] = 1 }
+      prefix = "bash " dir "/"
+    }
+    {
+      args = ""
+      for (i = 4; i <= NF; i++) args = args (i > 4 ? " " : "") $i
+      if (index(args, prefix) != 1) next
+      name = substr(args, length(prefix) + 1)
+      sub(/ .*/, "", name)
+      if (name in want) print $1
+    }'
+}
+
+# Print the PIDs to stop for the standard sims, from ONE snapshot on stdin: each root,
+# its descendants (this includes a worker that moved to its own process group, as
+# GNU timeout does), and the members of a session the ROOT ITSELF leads (a worker that
+# setsid started, with its tee child). A session is expanded only when sid[root]==root;
+# a legacy worker that merely sits in another session (the orchestrator's, or any
+# other) gets its descendants stopped and nothing else, so unrelated peers in that
+# session survive. Never this shell or its ancestors.
+_standard_sim_closure() {
+  awk -v dir="$1" -v self="$$" -v allow="$STANDARD_SIM_SCRIPTS" '
+    BEGIN {
+      n = split(allow, names, " ")
+      for (i = 1; i <= n; i++) want[names[i]] = 1
+      prefix = "bash " dir "/"
+    }
+    {
+      pid = $1; par[pid] = $2; sid[pid] = $3
+      args = ""
+      for (i = 4; i <= NF; i++) args = args (i > 4 ? " " : "") $i
+      kids[$2] = kids[$2] " " pid
+      if (index(args, prefix) == 1) {
+        name = substr(args, length(prefix) + 1); sub(/ .*/, "", name)
+        if (name in want) root[pid] = 1
+      }
+    }
+    END {
+      # Protect this shell and its ancestors.
+      p = self
+      while (p in par && !(p in prot) && p + 0 > 1) { prot[p] = 1; p = par[p] }
+      # A root that leads its own session owns that session.
+      for (r in root) if (sid[r] == r && !(r in prot)) sess[r] = 1
+      for (q in par) if ((sid[q] in sess) && !(q in prot)) member[q] = 1
+      # Breadth-first closure over children, from roots and session members.
+      for (q in root) queue[++qn] = q
+      for (q in member) queue[++qn] = q
+      for (i = 1; i <= qn; i++) {
+        q = queue[i]
+        if (q in seen || (q in prot)) continue
+        seen[q] = 1
+        m = split(kids[q], ks, " ")
+        for (j = 1; j <= m; j++) if (!(ks[j] in seen)) queue[++qn] = ks[j]
+      }
+      for (q in seen) print q
+    }'
+}
+
+# Print the standard sim PIDs that are still alive (zombies do not count).
+_alive_pids() {
+  local p st
+  for p in "$@"; do
+    kill -0 "$p" 2>/dev/null || continue
+    st=$(ps -o stat= -p "$p" 2>/dev/null)
+    [[ "$st" == Z* ]] && continue
+    printf '%s ' "$p"
+  done
+}
+
+# True when a standard sim for basename $1 is running from the exact script path.
+standard_sim_running() {
+  local snap
+  if ! snap=$(_proc_snapshot); then
+    echo "standard sims: cannot read the process table; skipping launch" >&2
+    return 0
+  fi
+  [[ -n "$(printf '%s\n' "$snap" | _standard_sim_roots "$(_standard_sim_dir)" "$1")" ]]
+}
+
+# Stop every standard sim worker and its closure, for a not-ready transport or a
+# lost adapter. Sends TERM, waits a few seconds, then KILL, and verifies. Returns 1 and
+# logs the survivors when any are still alive, so the caller can surface it. It never
+# touches T3/iot, updates, the agent or any other path.
+stop_standard_sims() {
+  local dir snap pids alive i
+  dir=$(_standard_sim_dir)
+  snap=$(_proc_snapshot) || { echo "standard sims: cannot read the process table" | tee -a "${LOG_FILE:-/dev/null}"; return 1; }
+  pids=$(printf '%s\n' "$snap" | _standard_sim_closure "$dir")
+  [[ -z "$pids" ]] && return 0
+  echo "stopping standard sim workers: $pids" | tee -a "${LOG_FILE:-/dev/null}"
+  # Bounded TERM wait, then KILL the survivors, then verify once more.
+  kill -TERM $pids 2>/dev/null
+  for i in 1 2 3; do
+    alive=$(_alive_pids $pids)
+    [[ -z "$alive" ]] && return 0
+    sleep 1
+  done
+  kill -KILL $alive 2>/dev/null
+  sleep 1
+  alive=$(_alive_pids $pids)
+  if [[ -n "$alive" ]]; then
+    echo "standard sims still running after SIGKILL: $alive" | tee -a "${LOG_FILE:-/dev/null}"
+    return 1
+  fi
+  return 0
+}
+
 # Enumerate EVERY non-loopback interface (not just the default-route one that
 # detect_phy_type classifies) and classify each wired/wireless/other, so the
 # hub/spoke can see a client's full adapter mix — e.g. a T2 box with one wired

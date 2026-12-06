@@ -188,6 +188,124 @@ function Test-SimTransportAvailable {
         default { return $false }
     }
 }
+# Standard sim scripts that Run-Simulation launches. Discovery and stop match the exact
+# full path of each one (the invoke token below), never a substring of a command line.
+# www_traffic is included because Run-Simulation launches it too.
+$script:StandardSimScripts = @(
+    'dns_fail.ps1','dns_latency.ps1','dhcp_fail.ps1','collab.ps1','iperf.ps1','download.ps1',
+    'ping_test.ps1','www_traffic.ps1','www_discover.ps1','rogue_dns.ps1','rogue_dns_burst.ps1'
+)
+
+# Return the exact command-line fragment Run-Simulation writes for one script:
+# ". '<full path>'", with single quotes in the path doubled.
+function Get-StandardSimInvokeToken {
+    param([string]$ScriptRoot, [string]$ScriptName)
+    $path = Join-Path $ScriptRoot $ScriptName
+    return ". '" + ($path -replace "'", "''") + "'"
+}
+
+# True when the command line really INVOKES the token, the way Run-Simulation writes it:
+# the token starts the -Command text or follows "; ", and ends the line, a ";" or the
+# " -Phy" argument. A token that is merely quoted or logged inside other text (for
+# example after a quote or an echo) does not match. Literal, case-insensitive.
+function Test-StandardSimInvocation {
+    param([string]$CommandLine, [string]$Token)
+    $pattern = '(?:\s-Command\s+|;\s+)' + [regex]::Escape($Token) + '(?:$|\s+-Phy\s|;)'
+    return [regex]::IsMatch($CommandLine, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+}
+
+# Return the standard sim worker roots and their process tree, from ONE Win32_Process
+# snapshot. A root is a powershell.exe/pwsh.exe whose command line contains the exact
+# invoke token. The tree is the roots' descendants by ParentProcessId. A child that
+# is created before its parent is skipped, because that means the parent PID was
+# reused. This shell and its ancestors are never returned. OnlyScript limits the roots
+# to one script name.
+function Get-StandardSimTree {
+    param([string]$ScriptRoot, [string]$OnlyScript = '')
+    $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    $names = if ($OnlyScript) { @($OnlyScript) } else { @($script:StandardSimScripts) }
+    $tokens = @($names | ForEach-Object { Get-StandardSimInvokeToken -ScriptRoot $ScriptRoot -ScriptName $_ })
+    $byId = @{}
+    foreach ($p in $procs) { $byId[[int]$p.ProcessId] = $p }
+    # Protect this shell and its ancestors, so the orchestrator is never a target.
+    $protected = @{}
+    $cur = [int]$PID
+    while ($cur -and $byId.ContainsKey($cur) -and -not $protected.ContainsKey($cur)) {
+        $protected[$cur] = $true
+        $cur = [int]$byId[$cur].ParentProcessId
+    }
+    $roots = @()
+    foreach ($p in $procs) {
+        if ($p.Name -notin @('powershell.exe', 'pwsh.exe')) { continue }
+        if ($protected.ContainsKey([int]$p.ProcessId) -or -not $p.CommandLine) { continue }
+        foreach ($token in $tokens) {
+            if (Test-StandardSimInvocation -CommandLine $p.CommandLine -Token $token) { $roots += $p; break }
+        }
+    }
+    # Breadth-first descendants by ParentProcessId, with the PID-reuse guard.
+    $tree = @{}
+    $queue = New-Object System.Collections.Queue
+    foreach ($r in $roots) { $tree[[int]$r.ProcessId] = $r; $queue.Enqueue($r) }
+    while ($queue.Count -gt 0) {
+        $parent = $queue.Dequeue()
+        foreach ($c in $procs) {
+            $cid = [int]$c.ProcessId
+            if ([int]$c.ParentProcessId -ne [int]$parent.ProcessId -or $tree.ContainsKey($cid) -or $protected.ContainsKey($cid)) { continue }
+            if ($c.CreationDate -lt $parent.CreationDate) { continue }
+            $tree[$cid] = $c
+            $queue.Enqueue($c)
+        }
+    }
+    return @($tree.Values)
+}
+
+# Stop every standard sim tree by EXPLICIT guarded IDs, deepest first. There is no
+# taskkill /T: it would re-enumerate children and kill a reused-parent-ID process the
+# tree guard excluded. Each kill is preceded by a fresh PID + creation-time check, so a
+# reused PID is never killed. One verify-and-retry pass follows. Returns $true when
+# nothing remains, otherwise logs the survivors (or the error) and returns $false. It
+# never throws: a status report must still publish.
+function Stop-StandardSims {
+    param([string]$ScriptRoot)
+    try {
+        $tree = @(Get-StandardSimTree -ScriptRoot $ScriptRoot)
+        if ($tree.Count -eq 0) { return $true }
+        # Depth = how many tree members are above it; deeper members go first.
+        $byId = @{}
+        foreach ($m in $tree) { $byId[[int]$m.ProcessId] = $m }
+        $ordered = @($tree | Sort-Object -Descending {
+            $d = 0; $c = $_
+            while ($byId.ContainsKey([int]$c.ParentProcessId) -and $d -lt 64) { $d++; $c = $byId[[int]$c.ParentProcessId] }
+            $d
+        })
+        for ($attempt = 0; $attempt -lt 2; $attempt++) {
+            foreach ($m in $ordered) {
+                if (@(Get-StandardSimSurvivors -Members @($m)).Count -eq 0) { continue }
+                & taskkill /PID ([int]$m.ProcessId) /F | Out-Null
+            }
+            if (@(Get-StandardSimSurvivors -Members $tree).Count -eq 0) { return $true }
+        }
+        $left = @(Get-StandardSimSurvivors -Members $tree | ForEach-Object { [int]$_.ProcessId })
+        Write-SimLog "standard sims still running after stop: $($left -join ',')"
+        return $false
+    } catch {
+        Write-SimLog "standard sims: stop failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# Return the members that are still running on a fresh snapshot. A match needs the same
+# PID and the same creation time, so a reused PID is not counted.
+function Get-StandardSimSurvivors {
+    param([object[]]$Members)
+    $now = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    $found = @()
+    foreach ($m in $Members) {
+        $hit = $now | Where-Object { [int]$_.ProcessId -eq [int]$m.ProcessId -and $_.CreationDate -eq $m.CreationDate }
+        if ($hit) { $found += $m }
+    }
+    return $found
+}
 function Get-DefaultRouteIfIndex {
     $r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
          Where-Object { $_.NextHop -and $_.NextHop -ne '0.0.0.0' } |

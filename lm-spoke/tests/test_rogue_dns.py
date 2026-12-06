@@ -145,6 +145,36 @@ def test_linux_stale_recovery(tmp_path, mode):
     assert "connection up" in calls(tmp_path)
 
 
+def run_restore_only(tmp_path, env):
+    """Run the redirected script in its recovery-only mode."""
+    return subprocess.run(["bash", str(tmp_path / "rogue_dns.sh"), "--restore-only"], env=env,
+                          capture_output=True, text=True, timeout=10)
+
+
+@pytest.mark.parametrize("mode", ["", "restore_fail"])
+def test_linux_restore_only_recovers_static_even_with_the_sim_off(tmp_path, mode):
+    """A static state left by a forced stop is rolled back; a failed rollback keeps it and fails."""
+    env = prepare_linux(tmp_path, server="", mode=mode)
+    seed_state(tmp_path, "static")
+    result = run_restore_only(tmp_path, env)
+    assert result.returncode == (1 if mode else 0)
+    assert read_state(tmp_path)["phase"] == ("static" if mode else "dhcp")
+    assert "device modify" not in calls(tmp_path) and "browser" not in calls(tmp_path)
+
+
+def test_linux_restore_only_never_starts_or_rewrites_state(tmp_path):
+    """With dhcp or no state, restore-only exits without a simulation, a network call or a state write."""
+    env = prepare_linux(tmp_path)
+    seed_state(tmp_path, "dhcp")
+    before = (tmp_path / "rogue_dns.state").read_text()
+    assert run_restore_only(tmp_path, env).returncode == 0
+    assert (tmp_path / "rogue_dns.state").read_text() == before
+    (tmp_path / "rogue_dns.state").unlink()
+    assert run_restore_only(tmp_path, env).returncode == 0
+    assert not (tmp_path / "rogue_dns.state").exists()
+    assert not calls(tmp_path)
+
+
 def test_linux_per_client_override(tmp_path):
     """The real singular apply_override helper overrides the blank global DNS."""
     env = prepare_linux(tmp_path, server="", override="rogue_dns_server=192.0.2.99")
@@ -157,17 +187,21 @@ def test_linux_dispatch_is_guarded_async_and_uncapped(tmp_path):
     """Execute the actual helper against a long sim; the second arg is a pause."""
     source = (ROOT / "clients/linux/simulation.sh").read_text()
     helper = source.split("run_simulation() {", 1)[1].split("\n}", 1)[0]
-    assert 'nohup bash "/usr/local/scripts/$script"' in helper
+    assert 'setsid nohup bash "$dir/$script"' in helper
     assert "timeout" not in helper
-    assert "if pgrep -f" in helper
-    assert "[[ \"$rogue_dns\" == \"on\" ]] && ! pgrep -f '[r]ogue_dns.sh'" in source
+    assert "standard_sim_running" in helper
+    assert "[[ \"$rogue_dns\" == \"on\" ]] && ! standard_sim_running rogue_dns.sh" in source
     assert 'run_simulation "rogue_dns.sh" 0' in source
     # A delayed child creates its marker independently of the launcher's return.
     (tmp_path / "rogue_dns.sh").write_text(f'sleep 1\ntouch "{tmp_path}/finished"\n')
-    script = "run_simulation() {" + helper + "\n}\n"
-    script = script.replace("/usr/local/scripts", str(tmp_path))
+    # Mac has no setsid; the lifecycle tests prove the real session. Here it just execs.
+    (tmp_path / "setsid").write_text('#!/bin/bash\nexec "$@"\n')
+    (tmp_path / "setsid").chmod(0o755)
+    script = f'source "{ROOT}/clients/lib/common.sh"\nsim_transport_available() {{ return 0; }}\n'
+    script += "run_simulation() {" + helper + "\n}\n"
     script += '_rsleep() { :; }\nrun_simulation rogue_dns.sh 0\nrun_simulation rogue_dns.sh 0\n'
-    subprocess.run(["bash", "-c", script], check=True, timeout=5)
+    env = dict(os.environ, PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}", _CS_SCRIPTS_DIR=str(tmp_path))
+    subprocess.run(["bash", "-c", script], check=True, timeout=5, env=env)
     # No assertion based on wall time: async ownership and lack of a cap above
     # are deterministic; wait generously for cleanup of the test child.
     deadline = time.monotonic() + 5
