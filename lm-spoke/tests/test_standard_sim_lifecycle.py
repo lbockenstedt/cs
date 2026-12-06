@@ -268,6 +268,22 @@ def test_proc_stat_parses_kernel_start_time_after_complex_comm(tmp_path, comm):
     assert proc.stdout.strip() == "1 41001 100 S"
 
 
+def test_proc_stat_missing_file_fails_without_output(tmp_path):
+    """A pid whose stat file is gone fails the identity lookup with no output."""
+    (_write_proc(tmp_path / "proc") / "stat").unlink()
+    proc = _proc_shell(tmp_path, "_proc_stat 41001")
+    assert proc.returncode != 0
+    assert proc.stdout == "" and proc.stderr == ""
+
+
+def test_snapshot_missing_cmdline_is_silent(tmp_path):
+    """A process whose cmdline vanished during the snapshot produces no output."""
+    (_write_proc(tmp_path / "proc") / "cmdline").unlink()
+    proc = _proc_shell(tmp_path, "_proc_snapshot")
+    assert proc.returncode == 0
+    assert proc.stdout == "" and proc.stderr == ""
+
+
 @pytest.mark.parametrize("next_start", [100, 200])
 def test_snapshot_rejects_pid_reuse_between_stat_reads(tmp_path, next_start):
     """The snapshot never combines an earlier invocation with a replacement PID."""

@@ -395,6 +395,7 @@ def _cache_worker_payload(tmp_path, *, usb=None, configured="wireless", status=N
     payload_out = tmp_path / "heartbeat.json"
     cache = tmp_path / "cache"
     source = _read("dashboard.sh")
+    phy_fn = re.search(r"^detect_dashboard_phy\(\) \{\n.*?^\}", source, re.M | re.S).group(0)
     fn = re.search(r"^run_cache_worker\(\) \{\n.*?^\}", source, re.M | re.S).group(0)
     fn = fn.replace("/usr/local/scripts/client-status.json", str(status_file))
     body = f"""
@@ -415,7 +416,7 @@ curl() {{
   printf '{{}}'
 }}
 sleep() {{ exit 0; }}
-""" + HW_STUBS + extra + fn + "\nrun_cache_worker\n"
+""" + HW_STUBS + extra + phy_fn + "\n" + fn + "\nrun_cache_worker\n"
     result, _ = _run(tmp_path, body, _CS_PHY_OVERRIDE_FILE=str(hint))
     assert result.returncode == 0, result.stderr
     return json.loads(payload_out.read_text())

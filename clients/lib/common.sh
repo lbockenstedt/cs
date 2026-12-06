@@ -184,7 +184,7 @@ _proc_stat() {
   local pid="$1" stat tail
   local -a fields
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-  stat=$(<"${_CS_PROC_ROOT:-/proc}/$pid/stat") 2>/dev/null || return 1
+  { stat=$(<"${_CS_PROC_ROOT:-/proc}/$pid/stat"); } 2>/dev/null || return 1
   [[ "${stat%% *}" == "$pid" && "$stat" == *") "* ]] || return 1
   tail="${stat##*) }"
   read -r -a fields <<< "$tail"
@@ -202,7 +202,7 @@ _proc_snapshot() {
   for entry in "$root"/[0-9]*; do
     pid="${entry##*/}"
     before=$(_proc_stat "$pid") || continue
-    args=$(tr '\000\r\n' '   ' < "$entry/cmdline" 2>/dev/null) 2>/dev/null || continue
+    { args=$(tr '\000\r\n' '   ' < "$entry/cmdline"); } 2>/dev/null || continue
     after=$(_proc_stat "$pid") || continue
     read -r parent session started state <<< "$before"
     read -r next_parent next_session next_start next_state <<< "$after"
@@ -382,8 +382,8 @@ detect_adapter_inventory() {
   adapters_json="[${entries}]"
 }
 
-# Detect the ACTIVE PHY type dynamically — NOT from simulation.conf's sim_phy
-# (which is the configured INTENT). Classifies ONLY the interface that owns the
+# Detect hardware PHY, not configuration intent. With no argument, classify only
+# the interface that owns the
 # DEFAULT ROUTE (the box's real uplink, the one with a gateway):
 #   wireless  → the negotiated 802.11 standard (ac/ax/n/g) via `iw dev link`
 #               (VHT=ac, HE=ax, HT=n; legacy rates → g), else just "wireless"
@@ -396,22 +396,32 @@ detect_adapter_inventory() {
 # symptom. No default route yet → stay "unknown"; never guess "ethernet".
 # Sets $phy_type. Best-effort + offline-tolerant (no network I/O — `iw`/`ip`
 # read kernel/netlink state). Used by dashboard.sh so the PHY row reflects what
-# is actually connected, not the config's choice.
+# is actually present, not merely the config's choice.
+#
+# Optional interface argument: when $1 is nonempty, skip the default-route lookup
+# and IPv4 prerequisites and classify the given interface directly (the caller has
+# already selected a real simulation interface).
 detect_phy_type() {
   phy_type="unknown"
   local iface base
-  iface=$(ip route show default 2>/dev/null \
-    | awk '/default/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-  [[ -z "$iface" ]] && return 0
-  # Belt-and-suspenders: never classify off a link-local-only (169.254 APIPA)
-  # interface — a NIC that never got a real DHCP lease. (A gateway-less iface
-  # can't hold a default route, so this only guards a pathological route.)
-  if ! ip -4 -o addr show dev "$iface" 2>/dev/null | grep 'inet ' | grep -qv '169\.25[34]\.'; then
-    return 0
+  if [[ -z "${1:-}" ]]; then
+    # Default-route mode: look up the active default route, skip if none.
+    iface=$(ip route show default 2>/dev/null \
+      | awk '/default/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    [[ -z "$iface" ]] && return 0
+    # Belt-and-suspenders: never classify off a link-local-only (169.254 APIPA)
+    # interface — a NIC that never got a real DHCP lease. (A gateway-less iface
+    # can't hold a default route, so this only guards a pathological route.)
+    if ! ip -4 -o addr show dev "$iface" 2>/dev/null | grep 'inet ' | grep -qv '169\.25[34]\.'; then
+      return 0
+    fi
+  else
+    # Explicit-interface mode: use the provided interface directly.
+    iface="$1"
   fi
   base="${iface%%@*}"
   # Same classifier as the adapter selectors and the inventory, so the active PHY
-  # and the reported media_type always agree for the default-route interface.
+  # and the reported media_type always agree for the selected interface.
   case "$(_adapter_media_type "$base")" in
     wireless) phy_type="wireless"; _detect_wifi_std "$base" ;;
     wired)    phy_type="ethernet" ;;
