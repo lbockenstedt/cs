@@ -200,7 +200,7 @@ def test_linux_dispatch_is_guarded_async_and_uncapped(tmp_path):
     script = f'source "{ROOT}/clients/lib/common.sh"\nsim_transport_available() {{ return 0; }}\n'
     # This unit checks launch ownership, not session cleanup; use a portable real
     # process snapshot with an unused SID field. Session behavior has its own tests.
-    script += '_proc_snapshot() { ps -axww -o pid=,ppid=,args= | awk \'{$2=$2 " 0"; print}\'; }\n'
+    script += '_proc_snapshot() { ps -axww -o pid=,ppid=,args= | awk \'{$2=$2 " 0 0 R"; print}\'; }\n'
     script += "run_simulation() {" + helper + "\n}\n"
     script += '_rsleep() { :; }\nrun_simulation rogue_dns.sh 0\nrun_simulation rogue_dns.sh 0\n'
     env = dict(os.environ, PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}", _CS_SCRIPTS_DIR=str(tmp_path))

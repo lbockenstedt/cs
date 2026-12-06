@@ -2,8 +2,8 @@
 
 Linux tests run real bash, real processes and real sessions. The `setsid` shim calls
 os.setsid() and then execs its arguments, so a launched worker is really in its own
-session. On macOS, where `ps` has no `sid` column, a `ps` shim adds the session id with
-os.getsid(). Production code keeps the native ps and setsid of Linux.
+session. On macOS a fixture supplies proc-format records from real processes;
+Linux tests use the kernel proc filesystem directly.
 
 Windows tests run the real PowerShell functions over an injected Win32_Process
 snapshot. A fake taskkill removes processes from that snapshot, and the fakes record
@@ -40,24 +40,61 @@ except OSError:
 os.execvp(sys.argv[1], sys.argv[1:])
 """
 
-# macOS ps has no sid column. For a `sid=` request this adds the session id from
-# os.getsid. Any other call passes straight through to the real ps.
-PS_SHIM = f"""#!{sys.executable}
-import os, subprocess, sys
-args = sys.argv[1:]
-if any("sid=" in a for a in args):
-    out = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ppid=,args="], capture_output=True, text=True).stdout
-    for line in out.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) < 3:
-            continue
-        try:
-            sid = os.getsid(int(parts[0]))
-        except OSError:
-            sid = 0
-        print(f"{{parts[0]}} {{parts[1]}} {{sid}} {{parts[2]}}")
-else:
-    os.execv("/bin/ps", ["/bin/ps", *args])
+# A proc-format provider for macOS-only integration fixtures. Real OS processes,
+# sessions and signals remain in use; deterministic identity-reuse tests below
+# independently control start ticks. No production fallback is installed.
+PROC_FIXTURE = f"""#!{sys.executable}
+import os, pathlib, subprocess, sys
+root = pathlib.Path(sys.argv[2])
+args = ["-axww"] if sys.argv[1] == "all" else ["-p", sys.argv[3]]
+result = subprocess.run(["/bin/ps", *args, "-o", "pid=,ppid=,stat=,args="],
+                        capture_output=True, text=True)
+if result.returncode and sys.argv[1] == "all":
+    raise SystemExit(result.returncode)
+rows = {{}}
+for line in result.stdout.splitlines():
+    parts = line.split(None, 3)
+    if len(parts) != 4 or not parts[0].isdigit() or not parts[1].isdigit():
+        continue
+    rows[parts[0]] = parts
+selected = set(rows)
+if sys.argv[1] == "all":
+    # Keep every test-owned process (including decoys), not the whole busy Mac.
+    selected = {{os.environ["PROC_OWNER"]}} | {{entry.name for entry in root.iterdir()}}
+    ancestor = rows[os.environ["PROC_OWNER"]][1]
+    while ancestor in rows:
+        selected.discard(ancestor)
+        ancestor = rows[ancestor][1]
+    while True:
+        children = {{pid for pid, row in rows.items() if row[1] in selected}}
+        if children <= selected:
+            break
+        selected |= children
+    for pid in list(selected):
+        while pid in rows and rows[pid][1] not in selected:
+            pid = rows[pid][1]
+            selected.add(pid)
+found = set()
+for pid in selected & rows.keys():
+    parts = rows[pid]
+    pid, ppid, state, command = parts
+    try:
+        sid = os.getsid(int(pid))
+    except ProcessLookupError:
+        continue
+    found.add(pid)
+    entry = root / pid
+    entry.mkdir(exist_ok=True)
+    fields = [state[0], ppid, "0", str(sid)] + ["0"] * 15 + [pid]
+    (entry / "stat").write_text(pid + " (fixture) " + " ".join(fields) + "\\n")
+    (entry / "cmdline").write_bytes(command.replace(" ", "\\0").encode() + b"\\0")
+stale = ([entry for entry in root.iterdir() if entry.name not in found]
+         if sys.argv[1] == "all" else [root / sys.argv[3]] if sys.argv[3] not in found else [])
+for entry in stale:
+    for name in ("stat", "cmdline"):
+        (entry / name).unlink(missing_ok=True)
+    if entry.exists():
+        entry.rmdir()
 """
 
 # A standard sim worker. It appends its PID to launches.log and starts a grandchild
@@ -121,8 +158,6 @@ def _setup(tmp_path):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     _shim(bindir / "setsid", SETSID_SHIM)
-    if sys.platform == "darwin":
-        _shim(bindir / "ps", PS_SHIM)
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     piddir = tmp_path / "pids"
@@ -134,6 +169,13 @@ def _setup(tmp_path):
         "PIDDIR": str(piddir),
         "HOME": str(tmp_path),
     }
+    if sys.platform == "darwin":
+        proc_root = tmp_path / "proc"
+        proc_root.mkdir()
+        provider = bindir / "proc-fixture"
+        _shim(provider, PROC_FIXTURE)
+        env.update(_CS_PROC_ROOT=str(proc_root), PROC_FIXTURE=str(provider),
+                   PROC_OWNER=str(os.getpid()))
     return scripts, piddir, env
 
 
@@ -166,13 +208,166 @@ def _orch(env, body, *, ready=True):
     stdout and stderr go to files, not pipes. Background children inherit them, so
     a pipe would stay open until the children exit and the test would hang.
     """
-    script = PRELUDE.format(lib=LIB, ready=0 if ready else 1) + body
+    script = PRELUDE.format(lib=LIB, ready=0 if ready else 1)
+    if sys.platform == "darwin":
+        common = LIB.read_text()
+        script += _sim_fn("_proc_snapshot", common).replace("_proc_snapshot()", "_kernel_snapshot()", 1) + "\n"
+        script += _sim_fn("_pid_is", common).replace("_pid_is()", "_kernel_pid_is()", 1) + "\n"
+        script += """
+_proc_snapshot() {
+ "$PROC_FIXTURE" all "$_CS_PROC_ROOT" || return 1
+ _kernel_snapshot
+}
+_pid_is() {
+ "$PROC_FIXTURE" one "$_CS_PROC_ROOT" "$1" || return 1
+ _kernel_pid_is "$@"
+}
+"""
+    script += body
     out_path = pathlib.Path(env["HOME"]) / "orch.out"
     err_path = pathlib.Path(env["HOME"]) / "orch.err"
     with out_path.open("w") as out, err_path.open("w") as err:
         proc = subprocess.run(["bash", "-c", script], env=env, stdout=out, stderr=err, timeout=90)
     return subprocess.CompletedProcess(proc.args, proc.returncode,
                                        out_path.read_text(), err_path.read_text())
+
+
+# ---------------------------------------------------------------------------
+# Linux: deterministic proc identities, without sending real signals
+# ---------------------------------------------------------------------------
+
+def _write_proc(root, pid=41001, *, started=100, state="S", comm="fixture",
+                parent=1, session=None, args=b"bash\0/fixture/scripts/dns_fail.sh\0"):
+    """Write the kernel fields used by cleanup to an isolated proc fixture."""
+    entry = root / str(pid)
+    entry.mkdir(parents=True, exist_ok=True)
+    fields = [state, str(parent), "0", str(session or pid)] + ["0"] * 15 + [str(started)]
+    (entry / "stat").write_text(f"{pid} ({comm}) {' '.join(fields)}\n")
+    (entry / "cmdline").write_bytes(args)
+    return entry
+
+
+def _proc_shell(tmp_path, body):
+    """Run the real proc helpers against fixtures; signals are recorded, not sent."""
+    env = {**os.environ, "HOME": str(tmp_path), "_CS_PROC_ROOT": str(tmp_path / "proc"),
+           "_CS_SCRIPTS_DIR": "/fixture/scripts", "LOG_FILE": str(tmp_path / "sim.log")}
+    script = f'source "{LIB}"\n' + """
+kill() { printf '%s %s\\n' "$1" "$2" >> "$HOME/signals"; }
+sleep() { :; }
+""" + body
+    return subprocess.run(["bash", "-c", script], env=env, text=True,
+                          capture_output=True, timeout=10)
+
+
+@pytest.mark.parametrize("comm", ["a name with spaces", "a ) name) with ) spaces", "a\nname ) with\nlines"])
+def test_proc_stat_parses_kernel_start_time_after_complex_comm(tmp_path, comm):
+    """Parenthesized names cannot shift the identity or process-state fields."""
+    _write_proc(tmp_path / "proc", comm=comm)
+    proc = _proc_shell(tmp_path, "_proc_stat 41001")
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "1 41001 100 S"
+
+
+@pytest.mark.parametrize("next_start", [100, 200])
+def test_snapshot_rejects_pid_reuse_between_stat_reads(tmp_path, next_start):
+    """The snapshot never combines an earlier invocation with a replacement PID."""
+    _write_proc(tmp_path / "proc", args=b"bash\0/fixture/scripts/dns_fail.sh\0argument\n41002 injected\rline\0")
+    proc = _proc_shell(tmp_path, f"""
+_proc_stat() {{
+ if [[ -f "$HOME/stat-read" ]]; then
+  printf '1 41001 {next_start} S\\n'
+ else
+  touch "$HOME/stat-read"
+  printf '1 41001 100 S\\n'
+ fi
+}}
+_proc_snapshot
+""")
+    assert proc.returncode == 0, proc.stderr
+    if next_start == 200:
+        assert proc.stdout == ""
+    else:
+        assert proc.stdout.splitlines() == [
+            "41001 1 41001 100 S bash /fixture/scripts/dns_fail.sh argument 41002 injected line "
+        ]
+
+
+def test_cleanup_closure_keeps_identity_tokens_and_excludes_unrelated_process(tmp_path):
+    """Owned sessions and descendants retain their original individual start ticks."""
+    root = tmp_path / "proc"
+    _write_proc(root)
+    _write_proc(root, 41002, started=101, parent=41001, session=41002, args=b"timeout\0")
+    _write_proc(root, 41003, started=102, session=41001, args=b"tee\0")
+    _write_proc(root, 42000, started=103, args=b"bash\0/other/dns_fail.sh\0")
+    proc = _proc_shell(tmp_path, '_proc_snapshot | _standard_sim_closure "$(_standard_sim_dir)"')
+    assert proc.returncode == 0, proc.stderr
+    assert set(proc.stdout.split()) == {"41001:100", "41002:101", "41003:102"}
+
+
+def test_pid_reused_before_first_signal_is_not_signalled_or_reported_alive(tmp_path):
+    """A replacement after discovery is not targeted even by the first TERM."""
+    entry = _write_proc(tmp_path / "proc", started=200)
+    new_stat = (entry / "stat").read_text()
+    _write_proc(tmp_path / "proc", started=100)
+    proc = _proc_shell(tmp_path, f"""
+captured=$(_proc_snapshot | _standard_sim_closure "$(_standard_sim_dir)")
+printf '%s' '{new_stat}' > "$_CS_PROC_ROOT/41001/stat"
+_signal_sim_pids -TERM $captured
+echo "ALIVE=$(_alive_pids $captured)"
+""")
+    assert proc.returncode == 0, proc.stderr
+    assert not (tmp_path / "signals").exists()
+    assert _kv(proc.stdout)["ALIVE"] == ""
+
+
+def test_pid_reused_during_term_wait_is_never_killed(tmp_path):
+    """Recycling a TERM target during the grace period cannot authorize KILL."""
+    entry = _write_proc(tmp_path / "proc", started=200)
+    new_stat = (entry / "stat").read_text()
+    _write_proc(tmp_path / "proc", started=100)
+    proc = _proc_shell(tmp_path, f"""
+sleep() {{ printf '%s' '{new_stat}' > "$_CS_PROC_ROOT/41001/stat"; }}
+stop_standard_sims
+echo "RC=$?"
+""")
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "signals").read_text().splitlines() == ["-TERM 41001"]
+    assert _kv(proc.stdout)["RC"] == "0"
+    assert "still running" not in proc.stdout
+
+
+@pytest.mark.parametrize("survives", [False, True])
+def test_stable_term_ignoring_identity_gets_kill_and_survivor_verification(tmp_path, survives):
+    """An unchanged worker escalates normally, and a failed stop remains visible."""
+    _write_proc(tmp_path / "proc")
+    kill_effect = ":" if survives else '[[ "$1" != -KILL ]] || rm "$_CS_PROC_ROOT/41001/stat"'
+    proc = _proc_shell(tmp_path, f"""
+kill() {{
+ printf '%s %s\\n' "$1" "$2" >> "$HOME/signals"
+ {kill_effect}
+}}
+stop_standard_sims
+echo "RC=$?"
+""")
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "signals").read_text().splitlines() == ["-TERM 41001", "-KILL 41001"]
+    assert _kv(proc.stdout)["RC"] == ("1" if survives else "0")
+    assert ("still running after SIGKILL" in proc.stdout) == survives
+
+
+@pytest.mark.parametrize("state", ["Z", "X", "missing"])
+def test_dead_or_missing_identity_is_neither_signalled_nor_a_survivor(tmp_path, state):
+    """Exited and vanished workers do not cause signals or false cleanup failures."""
+    entry = _write_proc(tmp_path / "proc", state=state)
+    if state == "missing":
+        (entry / "stat").unlink()
+    proc = _proc_shell(tmp_path, """
+_signal_sim_pids -TERM 41001:100
+echo "ALIVE=$(_alive_pids 41001:100)"
+""")
+    assert proc.returncode == 0, proc.stderr
+    assert not (tmp_path / "signals").exists()
+    assert _kv(proc.stdout)["ALIVE"] == ""
 
 
 # ---------------------------------------------------------------------------
@@ -473,10 +668,11 @@ def test_reattach_restarts_only_after_cleanup(tmp_path):
 run_simulation dns_fail.sh 0
 _wait_file "$PIDDIR/launches.log"
 W1=$(head -1 "$PIDDIR/launches.log")
+W1_START=$(_proc_snapshot | awk -v pid="$W1" '$1 == pid { print $4 }')
 sim_transport_available() { return 1; }
 stop_standard_sims
 echo "RC=$?"
-echo "W1_LEFT=$(_alive_pids $W1)"
+echo "W1_LEFT=$(_alive_pids "$W1:$W1_START")"
 sim_transport_available() { return 0; }
 run_simulation dns_fail.sh 0
 for _i in $(seq 100); do [ "$(wc -l < "$PIDDIR/launches.log" | tr -d ' ')" -ge 2 ] && break; sleep 0.1; done

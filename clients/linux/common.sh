@@ -178,8 +178,38 @@ STANDARD_SIM_SCRIPTS="dns_fail.sh dns_latency.sh dhcp_fail.sh collab.sh iperf.sh
 # Directory the standard sim scripts run from. Overridable so tests can use a tree.
 _standard_sim_dir() { printf '%s' "${_CS_SCRIPTS_DIR:-/usr/local/scripts}"; }
 
-# One snapshot of the process table, one line per process: "pid ppid sid args".
-_proc_snapshot() { ps -eo pid=,ppid=,sid=,args= 2>/dev/null; }
+# Read one kernel identity record: parent, session, start ticks and process state.
+# The final ") " closes comm even when a process name contains spaces or ")".
+_proc_stat() {
+  local pid="$1" stat tail
+  local -a fields
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  stat=$(<"${_CS_PROC_ROOT:-/proc}/$pid/stat") 2>/dev/null || return 1
+  [[ "${stat%% *}" == "$pid" && "$stat" == *") "* ]] || return 1
+  tail="${stat##*) }"
+  read -r -a fields <<< "$tail"
+  [[ ${#fields[@]} -ge 20 ]] || return 1
+  [[ "${fields[1]}" =~ ^[0-9]+$ && "${fields[3]}" =~ ^[0-9]+$ && "${fields[19]}" =~ ^[0-9]+$ ]] || return 1
+  printf '%s %s %s %s\n' "${fields[1]}" "${fields[3]}" "${fields[19]}" "${fields[0]}"
+}
+
+# Stable process records: "pid ppid sid start_ticks state args". Bracket cmdline
+# with stat reads so a recycled PID cannot acquire its predecessor's arguments.
+_proc_snapshot() {
+  local root="${_CS_PROC_ROOT:-/proc}" entry pid before after args
+  local parent session started state next_parent next_session next_start next_state
+  [[ -d "$root" && -r "$root" && -x "$root" ]] || return 1
+  for entry in "$root"/[0-9]*; do
+    pid="${entry##*/}"
+    before=$(_proc_stat "$pid") || continue
+    args=$(tr '\000\r\n' '   ' < "$entry/cmdline" 2>/dev/null) 2>/dev/null || continue
+    after=$(_proc_stat "$pid") || continue
+    read -r parent session started state <<< "$before"
+    read -r next_parent next_session next_start next_state <<< "$after"
+    [[ "$started" == "$next_start" ]] || continue
+    printf '%s %s %s %s %s %s\n' "$pid" "$next_parent" "$next_session" "$started" "$next_state" "$args"
+  done
+}
 
 # Print the PIDs of standard sim workers from the snapshot on stdin: a process whose
 # command line is exactly "bash <dir>/<name>" (optionally followed by arguments).
@@ -194,7 +224,7 @@ _standard_sim_roots() {
     }
     {
       args = ""
-      for (i = 4; i <= NF; i++) args = args (i > 4 ? " " : "") $i
+      for (i = 6; i <= NF; i++) args = args (i > 6 ? " " : "") $i
       if (index(args, prefix) != 1) next
       name = substr(args, length(prefix) + 1)
       sub(/ .*/, "", name)
@@ -202,7 +232,7 @@ _standard_sim_roots() {
     }'
 }
 
-# Print the PIDs to stop for the standard sims, from ONE snapshot on stdin: each root,
+# Print pid:start-tick identities to stop from ONE snapshot on stdin: each root,
 # its descendants (this includes a worker that moved to its own process group, as
 # GNU timeout does), and the members of a session the ROOT ITSELF leads (a worker that
 # setsid started, with its tee child). A session is expanded only when sid[root]==root;
@@ -217,9 +247,9 @@ _standard_sim_closure() {
       prefix = "bash " dir "/"
     }
     {
-      pid = $1; par[pid] = $2; sid[pid] = $3
+      pid = $1; par[pid] = $2; sid[pid] = $3; started[pid] = $4
       args = ""
-      for (i = 4; i <= NF; i++) args = args (i > 4 ? " " : "") $i
+      for (i = 6; i <= NF; i++) args = args (i > 6 ? " " : "") $i
       kids[$2] = kids[$2] " " pid
       if (index(args, prefix) == 1) {
         name = substr(args, length(prefix) + 1); sub(/ .*/, "", name)
@@ -243,18 +273,37 @@ _standard_sim_closure() {
         m = split(kids[q], ks, " ")
         for (j = 1; j <= m; j++) if (!(ks[j] in seen)) queue[++qn] = ks[j]
       }
-      for (q in seen) print q
+      for (q in seen) print q ":" started[q]
     }'
 }
 
-# Print the standard sim PIDs that are still alive (zombies do not count).
+# True only while this PID still names the captured live kernel process.
+_pid_is() {
+  local record parent session started state
+  record=$(_proc_stat "$1") || return 1
+  read -r parent session started state <<< "$record"
+  [[ "$started" == "$2" && "$state" != Z && "$state" != X ]]
+}
+
+# Print captured pid:start-tick identities that still exist, excluding reused PIDs.
 _alive_pids() {
-  local p st
-  for p in "$@"; do
-    kill -0 "$p" 2>/dev/null || continue
-    st=$(ps -o stat= -p "$p" 2>/dev/null)
-    [[ "$st" == Z* ]] && continue
-    printf '%s ' "$p"
+  local identity
+  for identity in "$@"; do
+    _pid_is "${identity%%:*}" "${identity#*:}" || continue
+    printf '%s ' "$identity"
+  done
+}
+
+# Revalidate immediately before each signal, never signalling a recycled identity.
+# Like the Windows creation-time guard, this is a check, not an atomic pidfd send.
+_signal_sim_pids() {
+  local sig="$1" identity pid
+  shift
+  for identity in "$@"; do
+    pid="${identity%%:*}"
+    if _pid_is "$pid" "${identity#*:}"; then
+      kill "$sig" "$pid" 2>/dev/null || echo "standard sims: $sig failed for $pid" >&2
+    fi
   done
 }
 
@@ -280,13 +329,13 @@ stop_standard_sims() {
   [[ -z "$pids" ]] && return 0
   echo "stopping standard sim workers: $pids" | tee -a "${LOG_FILE:-/dev/null}"
   # Bounded TERM wait, then KILL the survivors, then verify once more.
-  kill -TERM $pids 2>/dev/null
+  _signal_sim_pids -TERM $pids
   for i in 1 2 3; do
     alive=$(_alive_pids $pids)
     [[ -z "$alive" ]] && return 0
     sleep 1
   done
-  kill -KILL $alive 2>/dev/null
+  _signal_sim_pids -KILL $alive
   sleep 1
   alive=$(_alive_pids $pids)
   if [[ -n "$alive" ]]; then
