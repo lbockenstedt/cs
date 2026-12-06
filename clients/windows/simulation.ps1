@@ -114,9 +114,11 @@ function Send-Status {
             }
         }
 
+        # An unknown phy runs no sim, so report none as active. The configured-on
+        # flags stay in config for diagnostics and recovery.
         $activeSimulations = @()
         foreach ($name in @('dns_fail','dns_latency','collab','iperf','download','www_traffic','www_discover','rogue_dns','rogue_dns_burst','ping_test','ssidpw_fail','auth_fail','mac_auth_fail','dhcp_fail','client_offline')) {
-            if ((Get-Variable -Name $name -Scope Script -ValueOnly -ErrorAction SilentlyContinue) -eq 'on') {
+            if ($script:sim_phy -ne 'unknown' -and (Get-Variable -Name $name -Scope Script -ValueOnly -ErrorAction SilentlyContinue) -eq 'on') {
                 $activeSimulations += $name
             }
         }

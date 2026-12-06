@@ -1142,7 +1142,24 @@ class SimQuotaEngine:
         missing/empty adapter data — a client that hasn't reported yet is
         ineligible for wired/wireless sims (not "any" ones) until it does, so
         the reporting gap can't reproduce a wireless-only sim landing on a
-        wired-only client."""
+        wired-only client.
+
+        An UNKNOWN transport blocks every quota type, including "any" and
+        presence quotas (empty sim_id). The client runs no simulation with an
+        unknown phy, so it must not hold a quota. It is unknown when its
+        certified USB hint is "unknown" or malformed, or when it reports no
+        valid hint and its config sim_phy is "unknown". A valid certified hint
+        wins over a stale config sim_phy. With no hint at all, the legacy
+        behaviour below is kept."""
+        # Unknown transport blocks all quota types, checked before the
+        # presence shortcut below. The import is local: sim_config imports
+        # sim_quota, not this module.
+        import sim_config
+        cfg = c.get("config")
+        hint = sim_config.usb_phy_from_config(cfg)
+        if hint == "unknown" or (hint is None and isinstance(cfg, dict)
+                                 and cfg.get("sim_phy") == "unknown"):
+            return False
         # No sim means no media requirement.
         if not sim_id:
             return True
@@ -2130,6 +2147,16 @@ class SimQuotaEngine:
                     if c is None:
                         # Vanished from the registry — drop the dead entry.
                         assigned.pop(h, None)
+                        continue
+                    # Media/transport gate for RETAINED holders, before the flag and
+                    # offline checks: a holder whose transport is now unknown, or
+                    # whose media no longer matches, is released even while its
+                    # heartbeat is live. Otherwise an offline stale holder is kept
+                    # as "producing" and counted fulfilled.
+                    if not self._media_ok(c, sim_id):
+                        await self._release(h, sim_id, from_site, key)
+                        assigned.pop(h, None)
+                        actions["released"] += 1
                         continue
                     if sim_id and not self._has_sim_on(c, sim_id):
                         # Lost the sim override (human cleared it) — drop from

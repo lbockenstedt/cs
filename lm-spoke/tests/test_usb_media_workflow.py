@@ -287,11 +287,49 @@ def test_unknown_or_malformed_hint_keeps_no_media(config):
     assert eng._media_ok(c, "port_flap") is False
 
 
-def test_media_agnostic_sims_stay_eligible_with_unknown_hint():
-    """'any' sims keep their existing media gate even when the hint is unknown."""
+@pytest.mark.parametrize("sim_id", ["dns_fail", "auth_fail", "assoc_fail", "port_flap", ""])
+@pytest.mark.parametrize("config", [
+    {"usb_sim_phy": "unknown"},
+    {"usb_sim_phy": "Wired"},
+    {"usb_sim_phy": True},
+    ["wired"],
+])
+def test_unknown_or_malformed_hint_blocks_every_quota_type(sim_id, config):
+    """An unknown transport runs no simulation, so it holds no quota of any type."""
     eng = _engine()
-    assert eng._media_ok(_client([], {"usb_sim_phy": "unknown"}), "dns_fail") is True
-    assert eng._media_ok(_client(BOTH, {"usb_sim_phy": "unknown"}), "auth_fail") is True
+    assert eng._media_ok(_client(BOTH, config), sim_id) is False
+    assert eng._media_ok(_client([], config), sim_id) is False
+
+
+@pytest.mark.parametrize("sim_id", ["dns_fail", "auth_fail"])
+@pytest.mark.parametrize("config", [{}, {"wsite": "MIA"}])
+def test_absent_hint_keeps_media_agnostic_eligibility_with_no_inventory(sim_id, config):
+    """Legacy clients (no hint, no inventory) keep qualifying for 'any' sims."""
+    assert _engine()._media_ok(_client([], config), sim_id) is True
+
+
+@pytest.mark.parametrize("hint,adapters", [
+    ("wired", WIRED_ONLY), ("ethernet", WIRED_ONLY), ("wireless", WIRELESS_ONLY),
+])
+@pytest.mark.parametrize("sim_id", ["dns_fail", "auth_fail"])
+def test_valid_hint_still_qualifies_media_agnostic_sims(hint, adapters, sim_id):
+    """A valid certified hint keeps 'any' sims eligible on the matching media."""
+    assert _engine()._media_ok(_client(adapters, {"usb_sim_phy": hint}), sim_id) is True
+
+
+@pytest.mark.parametrize("sim_id", ["dns_fail", "assoc_fail", "port_flap", ""])
+def test_config_sim_phy_unknown_without_hint_blocks_all_quotas(sim_id):
+    """A stale config sim_phy 'unknown' with no USB hint blocks every quota type."""
+    assert _engine()._media_ok(_client(BOTH, {"sim_phy": "unknown"}), sim_id) is False
+
+
+def test_valid_usb_hint_overrides_stale_unknown_sim_phy():
+    """A certified hint wins over a stale config sim_phy of 'unknown'."""
+    eng = _engine()
+    c = _client(BOTH, {"usb_sim_phy": "wired", "sim_phy": "unknown"})
+    assert eng._media_ok(c, "dns_fail") is True
+    assert eng._media_ok(c, "port_flap") is True
+    assert eng._media_ok(c, "assoc_fail") is False
 
 
 def test_registry_report_without_hint_clears_stale_hint(tmp_path):

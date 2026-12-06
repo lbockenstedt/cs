@@ -204,10 +204,18 @@ connect_wifi 1
     assert "device wifi connect HomeSSID password test-password ifname wlan0" in calls
 
 
-@pytest.mark.parametrize("tag,expected", [("wired", "ethernet"), ("wireless", "wireless"),
-                                        ("other", "unknown")])
-def test_real_status_payload_carries_the_resolved_usb_flag(tmp_path, tag, expected):
-    """The producer sends the same validated USB flag used by connection dispatch."""
+@pytest.mark.parametrize("tag,expected,active", [
+    ("wired", "ethernet", ["dns_fail", "auth_fail"]),
+    ("wireless", "wireless", ["dns_fail", "auth_fail"]),
+    ("other", "unknown", []),
+])
+def test_real_status_payload_carries_the_resolved_usb_flag(tmp_path, tag, expected, active):
+    """The producer sends the same validated USB flag used by connection dispatch.
+
+    A valid tag reports its configured-on sims as active. An unknown transport
+    runs no sim, so it reports none as active, while the config flags stay on
+    for diagnostics.
+    """
     hint = tmp_path / "usb-phy-override.conf"
     hint.write_text(f"sim_phy={tag}\n")
     status = tmp_path / "client-status.json"
@@ -218,12 +226,18 @@ def test_real_status_payload_carries_the_resolved_usb_flag(tmp_path, tag, expect
 _dns_ceiling_saved() { printf 0; }
 web_server=on; server_url=https://example.invalid; hostname=test-client; platform=linux
 sim_phy=wireless; wladapter=""; error_log=()
+dns_fail=on; auth_fail=on
 resolve_sim_phy || true
 report_status 0
 """
     result, _ = _run(tmp_path, body, _CS_PHY_OVERRIDE_FILE=str(hint))
     assert result.returncode == 0, result.stderr
-    assert json.loads(status.read_text())["config"]["usb_sim_phy"] == expected
+    payload = json.loads(status.read_text())
+    assert payload["active_simulations"] == active
+    assert payload["config"]["dns_fail"] == "on"
+    assert payload["config"]["auth_fail"] == "on"
+    assert payload["config"]["usb_sim_phy"] == expected
+
 
 @pytest.mark.parametrize(
     "ip_addr",

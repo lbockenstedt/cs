@@ -553,8 +553,10 @@ report_status() {
   # (its heartbeat rides a separate backend network, so absence here ≠ offline).
   sim_ip=$(ip -4 -o route get 1.1.1.1 2>/dev/null | grep -oP 'src \K\S+' | head -n1)
   [[ "${gateway_reachable:-}" == "true" ]] && gateway_json=true
+  # An unknown phy runs no sim, so report none as active. The configured-on
+  # flags stay in config for diagnostics and recovery.
   for sim in dns_fail dns_latency assoc_fail port_flap iperf download www_traffic www_discover rogue_dns rogue_dns_burst ping_test ssidpw_fail auth_fail mac_auth_fail dhcp_fail collab client_offline; do
-    if [[ "${!sim}" == "on" ]]; then
+    if [[ "${!sim}" == "on" && "${sim_phy:-}" != "unknown" ]]; then
       [[ $first == true ]] && first=false || active_simulations+=","
       active_simulations+="\"$sim\""
     fi

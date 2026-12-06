@@ -118,10 +118,17 @@ def test_direct_auth_helpers_cannot_bypass_media_gate(tmp_path, phy, has_radio, 
     assert out["calls"] == []
 
 
-@pytest.mark.parametrize("tag,expected", [("wired", "ethernet"), ("wireless", "wireless"),
-                                        ("other", "unknown")])
-def test_real_status_payload_carries_the_resolved_usb_flag(tmp_path, tag, expected):
-    """The Windows beacon and connection dispatcher consume the same USB hint."""
+@pytest.mark.parametrize("tag,expected,active", [
+    ("wired", "ethernet", ["dns_fail", "auth_fail"]),
+    ("wireless", "wireless", ["dns_fail", "auth_fail"]),
+    ("other", "unknown", []),
+])
+def test_real_status_payload_carries_the_resolved_usb_flag(tmp_path, tag, expected, active):
+    """The Windows beacon and connection dispatcher consume the same USB hint.
+
+    A valid tag reports its configured-on sims as active. An unknown transport
+    runs no sim, so it reports none as active, while the config flags stay on.
+    """
     hint = tmp_path / "usb-phy-override.conf"
     hint.write_text(f"sim_phy={tag}\n")
     quoted = str(hint).replace("'", "''")
@@ -133,12 +140,17 @@ function Invoke-WebRequest {
     $script:sent = $Body | ConvertFrom-Json
 }
 $hostname='test-client'; $script:web_server='on'; $script:server_url='https://example.invalid'
+$script:dns_fail='on'; $script:auth_fail='on'
 """
     body += f"$script:sim_phy = Get-EffectiveSimPhy -Current 'wireless' -Path '{quoted}'\n"
     body += "Send-Status -Iteration 0\n"
-    body += _emit("result = $script:sent.config.usb_sim_phy; actual = $script:sim_phy")
+    body += _emit("result = $script:sent.config.usb_sim_phy; actual = $script:sim_phy; "
+                  "active = @($script:sent.active_simulations); "
+                  "dns = $script:sent.config.dns_fail; auth = $script:sent.config.auth_fail")
     out = _run(tmp_path, body)
     assert out["result"] == out["actual"] == expected
+    assert out["active"] == active
+    assert out["dns"] == "on" and out["auth"] == "on"
 
 
 def _adapter(name, idx, status="Up", media="802.3", phy="802.3", ndis=14,

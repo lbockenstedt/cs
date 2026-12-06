@@ -19,7 +19,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from sim_quota_engine import (  # noqa: E402
-    SimQuotaEngine, OFFLINE_TTL_S, TIER_UPGRADE_PER_SWEEP, GATEWAY_EXEMPT_SIMS)
+    SimQuotaEngine, OFFLINE_TTL_S, HARVEST_WINDOW_S, TIER_UPGRADE_PER_SWEEP, GATEWAY_EXEMPT_SIMS)
 
 
 class _FakeRegistry:
@@ -1609,3 +1609,53 @@ def test_media_mismatch_surfaces_in_diag(tmp_path):
     _run(eng.reconcile())
     blocked = eng._quota_diag["alert:A:MIA"]["blocked"]
     assert blocked.get("media_mismatch", 0) == 1, blocked
+
+
+_BOTH_MEDIA = [{"name": "eth0", "media_type": "wired", "is_default_route": False},
+               {"name": "wlan0", "media_type": "wireless", "is_default_route": True}]
+
+
+@pytest.mark.parametrize("sim_id,valid_hint,stale_hint,c0_adapters,c1_adapters", [
+    # media-agnostic sim: a live holder turns 'unknown' → released, substitute takes over
+    ("dns_fail", "ethernet", "unknown", _WIRED_ONLY, _WIRED_ONLY),
+    # media-tagged sim: a wireless holder whose hint turns wired is a wrong-media stale holder
+    ("assoc_fail", "wireless", "ethernet", _BOTH_MEDIA, _WIRELESS_ONLY),
+])
+@pytest.mark.parametrize("online", [True, False])
+def test_retained_holder_released_when_transport_turns_unknown_or_wrong_media(
+        tmp_path, sim_id, valid_hint, stale_hint, c0_adapters, c1_adapters, online):
+    """A retained holder re-passes the media gate on every sweep, even while live.
+
+    c0 is validly certified and holds the quota. Its USB hint then goes stale
+    (unknown, or the wrong media), with a live heartbeat or within offline grace. The
+    reconcile must release c0 at once and hand the quota to healthy c1, and
+    c0 must count as nothing. Once c0 is valid again and c1 is gone, c0 is
+    eligible to re-take the quota.
+    """
+    quota = {"alert_id": "A", "sim_id": sim_id, "count": 1, "site": "MIA", "enabled": True}
+    c0 = _client("c0", "MIA", adapters=c0_adapters, sim_flags={"usb_sim_phy": valid_hint})
+    spoke = _FakeSpoke({"c0": c0}, [quota], tmp_path)
+    # The real registry deletes engine-owned keys on release, so the test uses the
+    # provenance-aware fake. The plain fake leaves a literal "off", which reads as
+    # a human pin and blocks re-taking the quota.
+    spoke.registry = _ProvRegistry({"c0": c0})
+    eng = SimQuotaEngine(spoke)
+    _run(eng.reconcile())
+    assert set(eng._ledger["alert:A:MIA"]["clients"]) == {"c0"}
+
+    # c0's transport goes stale, while a healthy c1 becomes available.
+    spoke.registry.clients["c0"]["config"]["usb_sim_phy"] = stale_hint
+    spoke.registry.clients["c0"]["last_seen"] = time.time() - (0 if online else (HARVEST_WINDOW_S + OFFLINE_TTL_S) / 2)
+    spoke.registry.clients["c1"] = _client("c1", "MIA", adapters=c1_adapters)
+    _run(eng.reconcile())
+    assert set(eng._ledger["alert:A:MIA"]["clients"]) == {"c1"}, \
+        "a stale-transport holder must not stay counted as fulfilled"
+    assert not eng._has_sim_on(spoke.registry.get("c0"), sim_id), \
+        "the engine must release its override, not leave it on"
+
+    # c0 is certified again. Once c1 is gone, c0 is eligible and re-takes the quota.
+    spoke.registry.clients["c0"]["config"]["usb_sim_phy"] = valid_hint
+    spoke.registry.clients["c0"]["last_seen"] = time.time()
+    del spoke.registry.clients["c1"]
+    _run(eng.reconcile())
+    assert set(eng._ledger["alert:A:MIA"]["clients"]) == {"c0"}
