@@ -98,6 +98,7 @@ _self_path="/usr/local/scripts/simulation.sh"
 # fresh code (same mechanism as the old single-file check below, just covering
 # every file we source). Listed once here, used by the in-loop change check.
 _NET_SOURCE_FILES=(
+  /usr/local/scripts/common.sh
   /usr/local/scripts/network_common.sh
   /usr/local/scripts/connect_psk.sh
   /usr/local/scripts/connect_1x.sh
@@ -449,6 +450,12 @@ mac_auth_fail_mac=$(get_value 'address' 'mac_auth_fail_mac')
 #CS_OVERRIDE_KEYS list live in common.sh (kept in sync with dashboard.sh).
 #------------------------------------------------------------
 apply_overrides
+# Resolve the final sim_phy (canonical wired/wireless, validated USB hint last).
+# An invalid value leaves sim_phy=unknown and the resolver logs why; pause briefly
+# (sims have not started yet) and carry on with no Wi-Fi touched.
+if ! resolve_sim_phy; then
+  echo "sim_phy unresolved — running with unknown phy, no Wi-Fi" | tee -a ${LOG_FILE}
+fi
 # A [username] override can re-set sim_load to non-numeric — re-coerce so the
 # `-lt` gate stays safe.
 [[ "$sim_load" =~ ^[0-9]+$ ]] || sim_load=0
@@ -535,7 +542,11 @@ report_status() {
   [[ "${web_server:-off}" != "on" ]] && return 0
   [[ -z "${server_url:-}" ]] && return 0
   local connected_ssid sim_ip gateway_json=false first=true active_simulations=""
-  connected_ssid=$(nmcli -t -f active,ssid dev wifi 2>/dev/null | grep '^yes' | cut -d: -f2 | head -n1)
+  # Only a Wi-Fi intent reads the Wi-Fi scan list; wired and no-radio report no SSID.
+  connected_ssid=""
+  if _wifi_allowed; then
+    connected_ssid=$(nmcli -t -f active,ssid dev wifi 2>/dev/null | grep '^yes' | cut -d: -f2 | head -n1)
+  fi
   # IPv4 source address of the default route (the sim interface's address);
   # works for both wifi and wired. Empty when there's no route / no IP yet —
   # relayed to the hub so a T2 client that never got an IP can be detected
@@ -564,9 +575,10 @@ report_status() {
   detect_adapter_inventory
   local payload
   printf -v payload \
-    '{"hostname":"%s","simulation_id":"%s","platform":"%s","iteration":%s,"connected_ssid":"%s","ip":"%s","gateway_reachable":%s,"dns_ceiling":%s,"active_simulations":[%s],"errors":%s,"adapters":%s,"config":{"kill_switch":"%s","dns_fail":"%s","dns_latency":"%s","iperf":"%s","www_traffic":"%s","www_discover":"%s","rogue_dns":"%s","rogue_dns_burst":"%s","download":"%s","ping_test":"%s","ssidpw_fail":"%s","auth_fail":"%s","mac_auth_fail":"%s","dhcp_fail":"%s","collab":"%s","client_offline":"%s"}}' \
+    '{"hostname":"%s","simulation_id":"%s","platform":"%s","iteration":%s,"connected_ssid":"%s","ip":"%s","gateway_reachable":%s,"dns_ceiling":%s,"active_simulations":[%s],"errors":%s,"adapters":%s,"config":{"usb_sim_phy":"%s","kill_switch":"%s","dns_fail":"%s","dns_latency":"%s","iperf":"%s","www_traffic":"%s","www_discover":"%s","rogue_dns":"%s","rogue_dns_burst":"%s","download":"%s","ping_test":"%s","ssidpw_fail":"%s","auth_fail":"%s","mac_auth_fail":"%s","dhcp_fail":"%s","collab":"%s","client_offline":"%s"}}' \
     "$(json_escape "$hostname")" "$(json_escape "${simulation_id:-}")" "$(json_escape "$platform")" \
     "$iteration" "$(json_escape "${connected_ssid:-}")" "$(json_escape "${sim_ip:-}")" "$gateway_json" "$dns_ceiling" "$active_simulations" "$errors_json" "$adapters_json" \
+    "$(json_escape "${usb_sim_phy:-}")" \
     "$(json_escape "${kill_switch:-off}")" "$(json_escape "${dns_fail:-off}")" "$(json_escape "${dns_latency:-off}")" "$(json_escape "${iperf:-off}")" \
     "$(json_escape "${www_traffic:-off}")" "$(json_escape "${www_discover:-off}")" "$(json_escape "${rogue_dns:-off}")" "$(json_escape "${rogue_dns_burst:-off}")" "$(json_escape "${download:-off}")" "$(json_escape "${ping_test:-off}")" \
     "$(json_escape "${ssidpw_fail:-off}")" "$(json_escape "${auth_fail:-off}")" "$(json_escape "${mac_auth_fail:-off}")" "$(json_escape "${dhcp_fail:-off}")" \
@@ -611,6 +623,11 @@ _run_apt_once() {
     _apt_done=1
   fi
 }
+if [[ "$sim_phy" == unknown ]]; then
+  report_status 0
+  _isleep 10
+  continue
+fi
 #------------------------------------------------------------
 #Run simulation scripts
 #------------------------------------------------------------
@@ -683,16 +700,17 @@ fi
 #------------------------------------------------------------
 #Attempting WiFi connection
 #------------------------------------------------------------
-# Ethernet sims don't use wifi — skip the association+teardown so we don't key
-# the radio and burn a full connect cycle just to immediately shut it down.
-if [[ "$sim_phy" != "ethernet" ]]; then
+# Only a wireless intent with a real Wi-Fi adapter associates. Wired and no-radio
+# sims skip the association+teardown so we never key a radio the client doesn't
+# have or wasn't asked to use.
+if _wifi_allowed; then
   connect_wifi 30
 fi
 #------------------------------------------------------------
 #Dumping Current Device List
 #------------------------------------------------------------
 echo Disabling unused interface | tee -a ${LOG_FILE}
-if [[ "$sim_phy" == "ethernet" ]]; then sudo ip link set dev $wladapter down; fi
+if [[ "$sim_phy" == "ethernet" && -n "${wladapter:-}" ]]; then sudo ip link set dev "$wladapter" down; fi
 if [[ "$sim_phy" == "wireless" ]]; then ea_down; fi
 #------------------------------------------------------------
 #Checking to see if the default gateway is reachable
@@ -700,7 +718,9 @@ if [[ "$sim_phy" == "wireless" ]]; then ea_down; fi
 _apt_done=0
 gateway_reachable=false
 detect_wlan_adapter
-sudo rfkill unblock wifi; sudo rfkill unblock all
+if _wifi_allowed; then
+  sudo rfkill unblock wifi; sudo rfkill unblock all
+fi
 dfgw=$(ip route | grep -oP 'default via \K\S+')
 if _wait_gateway "$dfgw"; then gw_ok=true; else gw_ok=false; fi
 if [[ "$sim_phy" == "wireless" ]]; then
@@ -712,9 +732,11 @@ if [[ "$sim_phy" == "wireless" ]]; then
     _run_apt_once
   else
     echo Network connection failed | tee -a ${LOG_FILE}
-    _wait_wlan_adapter 15   # was: blind `sleep 15` — polls until the adapter appears
-    connect_wifi 180
-    dfgw=$(ip route | grep -oP 'default via \K\S+')
+    if _wifi_allowed; then
+      _wait_wlan_adapter 15   # was: blind `sleep 15` — polls until the adapter appears
+      connect_wifi 180
+      dfgw=$(ip route | grep -oP 'default via \K\S+')
+    fi
   fi
 else
   # Ethernet just needs the gateway ping to succeed — no WiFi fallback.
@@ -732,7 +754,7 @@ fi
 if [[ "$sim_load" -lt "$rn_sim_load" ]]; then
   echo Simulation load under threshold | tee -a ${LOG_FILE}
   echo Skipping Simulations but staying associated | tee -a ${LOG_FILE}
-  if [[ "$sim_phy" != "ethernet" ]] && [[ "$ssidpw_fail" != "on" ]] && [[ -n ${wladapter} ]] && ! _is_wifi_connected; then
+  if [[ "$sim_phy" == "wireless" ]] && _wifi_allowed && [[ "$ssidpw_fail" != "on" ]] && ! _is_wifi_connected; then
     # Only reconnect if we're NOT already associated. manage_connection up is
     # event-driven (iw event + nmcli exit) — the 180 is just the silent-AP
     # backstop, not a blind wait: it returns the instant activation completes or
@@ -842,8 +864,8 @@ if [ "$kill_switch" != "on" ]; then
     if [[ "$ssidpw_fail" == "on" ]]; then
      if [[ "$sim_phy" == "ethernet" ]]; then
       echo "SSID Incorrect Password has no wired equivalent — skipping (sim_phy=ethernet)" | tee -a ${LOG_FILE}
-     elif [[ -z ${wladapter} ]]; then
-      echo "SSID Incorrect Password requires a wireless adapter — none detected, skipping" | tee -a ${LOG_FILE}
+     elif ! _wifi_allowed; then
+      echo "SSID Incorrect Password requires wireless intent and a wireless adapter — skipping" | tee -a ${LOG_FILE}
      elif [[ "$(_ssid_auth)" == "open" ]]; then
       echo "SSID Incorrect Password does not apply to an open SSID (no password) — skipping" | tee -a ${LOG_FILE}
      else
@@ -881,8 +903,8 @@ if [ "$kill_switch" != "on" ]; then
       else
         echo "Auth Failure (wired) requires a wired adapter — none detected, skipping" | tee -a ${LOG_FILE}
       fi
-     elif [[ -z ${wladapter} ]]; then
-      echo "Auth Failure (wireless) requires a wireless adapter — none detected, skipping" | tee -a ${LOG_FILE}
+     elif ! _wifi_allowed; then
+      echo "Auth Failure (wireless) requires wireless intent and a wireless adapter — skipping" | tee -a ${LOG_FILE}
      else
      echo Running Auth Failure | tee -a ${LOG_FILE}
      for i in {1..100}; do
@@ -906,8 +928,8 @@ if [ "$kill_switch" != "on" ]; then
       else
         echo "MAC Auth Failure (wired) requires a wired adapter — none detected, skipping" | tee -a ${LOG_FILE}
       fi
-     elif [[ -z ${wladapter} ]]; then
-      echo "MAC Auth Failure (wireless) requires a wireless adapter — none detected, skipping" | tee -a ${LOG_FILE}
+     elif ! _wifi_allowed; then
+      echo "MAC Auth Failure (wireless) requires wireless intent and a wireless adapter — skipping" | tee -a ${LOG_FILE}
      else
      echo "Running MAC Auth Failure (spoofed MAC deny-list test, target=${mac_auth_fail_mac})" | tee -a ${LOG_FILE}
      # Resolve the connection PROFILE name the same way connect_wifi does.
@@ -966,7 +988,7 @@ if [ "$kill_switch" != "on" ]; then
      # (connect_wired_1x.sh) and brings the plain DHCP connection back up on
      # $eadapter, the wired counterpart of the connect_wifi 5 restore below.
      wired_1x_restore
-   else
+   elif _wifi_allowed; then
    ssidpw=$(get_value $username 'ssidpw'); [[ -z "$ssidpw" ]] && ssidpw=$(get_value $simulation_id 'ssidpw')
    # Restore dot1x_password too — the fail loop corrupts it for 1X clients
    # (${real_dot1x}_fail), and without a restore the maintenance connect_wifi 5
@@ -986,6 +1008,10 @@ if [ "$kill_switch" != "on" ]; then
    _conn_ok=0
    if ! _wait_gateway "$dfgw"; then
      echo Attempting to reset adapter | tee -a ${LOG_FILE}
+     if ! _wifi_allowed; then
+       echo "  no Wi-Fi for sim_phy=${sim_phy:-unset} — skipping adapter reset" | tee -a ${LOG_FILE}
+       _conn_ok=1
+     else
      _wait_wlan_adapter 15   # was: blind `sleep 15` — polls until the adapter appears
      delete_matching_connections
      # Event-driven success signal: connect_wifi returns 0 only when nmcli reaches
@@ -994,6 +1020,7 @@ if [ "$kill_switch" != "on" ]; then
      # force a cycle here — this IS the explicit "reset the adapter" recovery site.
      connect_wifi 180 reset
      _conn_ok=$?
+     fi
      echo WLAN Adapter name $wladapter | tee -a ${LOG_FILE}
     fi
     if [[ "$_conn_ok" -ne 0 ]]; then

@@ -266,6 +266,7 @@ function Build-1xProfile {
 # Mirrors bash connect_1x -> _connect_1x_normal.
 function Connect-Wifi1x {
     param([int]$WaitTime = 180, [switch]$Reset)
+    if (-not (Test-WifiAllowed)) { return $false }
 
     $targetSsid = Get-SimTargetSsid
     if ([string]::IsNullOrWhiteSpace($targetSsid)) {
@@ -307,6 +308,7 @@ function Connect-Wifi1x {
 # _connect_1x_fast.
 function Connect-Wifi1xFail {
     param([int]$CapSeconds = 5)
+    if (-not (Test-WifiAllowed)) { return $false }
 
     $targetSsid = Get-SimTargetSsid
     if ([string]::IsNullOrWhiteSpace($targetSsid)) { return }

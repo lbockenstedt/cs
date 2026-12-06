@@ -25,6 +25,7 @@ version=0.01
 # connect_1x — normal genuine 1X associate. $1 = nmcli -w backstop (sec),
 # $2 = "reset" to force a radio cycle. Tracks the reconnect ramp (track=1).
 connect_1x() {
+  _wifi_allowed || return 1
   _connect_1x_normal "$1" "$2"
 }
 
@@ -32,6 +33,7 @@ connect_1x() {
 # backstop (default 5). Does NOT track the reconnect ramp: this is a fail-sim,
 # its expected auth failures must not pollute the genuine-reconnect counter/ramp.
 connect_1x_fail() {
+  _wifi_allowed || return 1
   _connect_1x_fast "${1:-5}"
 }
 

@@ -69,12 +69,11 @@ function Get-AdapterInventory {
     foreach ($adapter in (Get-NetAdapter -ErrorAction SilentlyContinue)) {
         $name = [string]$adapter.Name
         if ([string]::IsNullOrWhiteSpace($name)) { continue }
-        $desc = [string]$adapter.InterfaceDescription
-        $media = 'other'
-        if ($name -match 'wi-fi|wireless|wlan' -or $desc -match 'wi-fi|wireless|wlan|802\.11') {
-            $media = 'wireless'
-        } elseif ($name -match 'ethernet|eth' -or $desc -match 'ethernet|gigabit|usb.*lan|usb.*ethernet|realtek|intel') {
-            $media = 'wired'
+        # Same classifier as the sim selectors: hardware metadata, never the name.
+        $media = switch (Get-AdapterMediaType -Adapter $adapter) {
+            'wireless' { 'wireless' }
+            'ethernet' { 'wired' }
+            default { 'other' }
         }
         $isDefault = $false
         if ($defaultIfIndex -ne $null -and $adapter.ifIndex -eq $defaultIfIndex) {
@@ -137,6 +136,7 @@ function Send-Status {
             active_simulations = $activeSimulations
             config = @{
                 sim_phy = [string]$script:sim_phy
+                usb_sim_phy = [string]$script:usb_sim_phy
                 dot1x_eap = [string]$script:dot1x_eap
                 kill_switch = [string]$script:kill_switch
                 dns_fail = [string]$script:dns_fail
@@ -247,6 +247,9 @@ function Connect-Wifi {
     # (connect_1x.ps1) or open (connect_open.ps1) per Get-SimSsidAuth. Mirrors the
     # Linux simulation.sh sourcing network_common.sh + connect_psk.sh +
     # connect_1x.sh + connect_open.sh.
+    # A wired (or radio-less) client never touches Wi-Fi: return false before any
+    # association attempt.
+    if (-not (Test-WifiAllowed)) { return $false }
     return [bool](Connect-WifiPsk)
 }
 
@@ -255,6 +258,9 @@ function Manage-Connection {
         [string]$Action,
         [int]$WaitTime
     )
+
+    # Guard before anything enables or cycles the radio.
+    if (-not (Test-WifiAllowed)) { return $false }
 
     $adapter = Get-WifiAdapter
     if (-not $adapter) {
@@ -540,6 +546,16 @@ while ($true) {
     )
     $script:wwwTrafficConfigured = $script:www_traffic
 
+    # Resolve the effective PHY after the overrides. An unresolvable value is an invalid
+    # config: log it, back off with a bounded sleep and skip this iteration. Never guess.
+    $rawPhy = $script:sim_phy
+    $script:sim_phy = Get-EffectiveSimPhy -Current $script:sim_phy
+    if ($script:sim_phy -eq 'unknown') {
+        Write-SimDebug "ERROR: sim_phy '$rawPhy' is invalid or unresolved; skipping this iteration"
+        Send-Status -Iteration 0
+        Start-Sleep -Seconds 60
+        continue
+    }
     if (Test-Path -LiteralPath $killSwitchPath) {
         $globalKillRaw = Get-Content -LiteralPath $killSwitchPath -ErrorAction SilentlyContinue | Select-Object -First 1
         $globalKill = [string]$globalKillRaw
@@ -576,21 +592,26 @@ while ($true) {
     if ($script:sim_phy -eq 'ethernet' -and $wladapter) {
         Disable-NetAdapter -Name $wladapter.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
     }
-    if ($script:sim_phy -eq 'wireless' -and $eadapter) {
+    # Never disable a wired management NIC identified by its link-local address.
+    if ($script:sim_phy -eq 'wireless' -and $eadapter -and -not (Test-ManagementAdapter -Adapter $eadapter)) {
         Disable-NetAdapter -Name $eadapter.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
     }
 
     $gateway = Get-DefaultGateway
-    if ((Test-GatewayReachable -Gateway $gateway) -and $script:sim_phy -eq 'wireless' -and $wladapter) {
+    # A reachable gateway is success for a wired client with no WLAN; a wireless client
+    # needs its Wi-Fi adapter as well. Only a wireless client with a radio retries Wi-Fi.
+    if ((Test-GatewayReachable -Gateway $gateway) -and ($script:sim_phy -eq 'ethernet' -or ($script:sim_phy -eq 'wireless' -and $wladapter))) {
         Write-SimDebug 'Successful network connection - Pre-Simulation'
         Write-SimDebug 'In Pre-Simulation'
     } else {
         Write-SimDebug 'Network connection failed'
         Write-SimDebug 'In Pre-Simulation'
-        Start-Sleep -Seconds 15
-        $wladapter = Get-WifiAdapter
-        [void](Connect-Wifi)
-        Start-Sleep -Seconds 15
+        if (Test-WifiAllowed) {
+            Start-Sleep -Seconds 15
+            $wladapter = Get-WifiAdapter
+            [void](Connect-Wifi)
+            Start-Sleep -Seconds 15
+        }
         $gateway = Get-DefaultGateway
     }
 
@@ -621,7 +642,7 @@ while ($true) {
             $gateway = Get-DefaultGateway
             $script:gateway_reachable = Test-GatewayReachable -Gateway $gateway
             Send-Status -Iteration $z
-            if ((($script:ssidpw_fail -eq 'on') -or ($script:auth_fail -eq 'on') -or ($script:mac_auth_fail -eq 'on')) -and $null -ne $wladapter) {
+            if ((($script:ssidpw_fail -eq 'on') -or ($script:auth_fail -eq 'on') -or ($script:mac_auth_fail -eq 'on')) -and (Test-WifiAllowed)) {
                 $correctSsidpw = get_value $script:simulation_id 'ssidpw'
                 if ($script:ssidpw_fail -eq 'on') {
                     # Fast wrong-password loop (<=~6s/attempt) so the "WPA Passphrase
@@ -676,15 +697,22 @@ while ($true) {
                 } else {
                     Write-SimDebug 'Network connection failed'
                     Write-SimDebug 'In Simulation Loop'
-                    Write-SimDebug 'Attempting to reset adapter'
-                    Start-Sleep -Seconds 15
-                    $wladapter = Get-WifiAdapter
-                    Remove-WifiProfile -ProfileName (Get-TargetSsid)
-                    [void](Connect-Wifi)
-                    if ($wladapter) {
-                        Write-SimDebug "WLAN Adapter name $($wladapter.Name)"
+                    # Wi-Fi reset only for a wireless client with a radio; a wired client
+                    # gets one bounded wait and no radio touch. A missing adapter never
+                    # costs the full wait.
+                    if (Test-WifiAllowed) {
+                        Write-SimDebug 'Attempting to reset adapter'
+                        Start-Sleep -Seconds 15
+                        $wladapter = Get-WifiAdapter
+                        Remove-WifiProfile -ProfileName (Get-TargetSsid)
+                        [void](Connect-Wifi)
+                        if ($wladapter) {
+                            Write-SimDebug "WLAN Adapter name $($wladapter.Name)"
+                        }
+                        Start-Sleep -Seconds 15
+                    } else {
+                        Start-Sleep -Seconds 15
                     }
-                    Start-Sleep -Seconds 15
                     $gateway = Get-DefaultGateway
                     if (Test-GatewayReachable -Gateway $gateway) {
                         Write-SimDebug 'Successful network connection'
@@ -788,10 +816,11 @@ while ($true) {
 
     if ($script:allow_offline -in @('on', 'yes')) {
         Write-SimDebug 'Bringing all interfaces down'
-        if ($wladapter) {
+        # Guard teardown: the management NIC is never disabled.
+        if ($wladapter -and -not (Test-ManagementAdapter -Adapter $wladapter)) {
             Disable-NetAdapter -Name $wladapter.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
         }
-        if ($eadapter) {
+        if ($eadapter -and -not (Test-ManagementAdapter -Adapter $eadapter)) {
             Disable-NetAdapter -Name $eadapter.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
         }
         Write-SimDebug "Sleeping for $($script:rn_offline_time) seconds"
@@ -801,7 +830,8 @@ while ($true) {
         if ($eadapter) {
             Enable-NetAdapter -Name $eadapter.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
         }
-        if ($wladapter) {
+        # Re-enable Wi-Fi only for a wireless client; a wired client never cycles its radio.
+        if ($wladapter -and (Test-WifiAllowed)) {
             Enable-NetAdapter -Name $wladapter.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
         }
         Write-SimDebug '------------------------------'

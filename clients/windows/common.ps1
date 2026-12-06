@@ -104,17 +104,76 @@ function Get-SimBucket {
 # NIC. Get-PhyType classifies the interface that owns the DEFAULT ROUTE (the real
 # uplink) — mirrors common.sh detect_phy_type: wireless→negotiated 802.11 std,
 # ethernet→"ethernet", never guess "ethernet" for a gateway-less/APIPA NIC.
+# Get-AdapterMediaType — the ONE Wi-Fi / wired / other classifier for the sim.
+# It reads hardware metadata only (MediaType, PhysicalMediaType, NdisPhysicalMedium,
+# Virtual, HardwareInterface). It never uses a vendor list or the interface name, so
+# an adapter called "Ethernet 3" that is really native 802.11 is still wireless, and
+# a "Wi-Fi" named wired NIC is still wired. Returns 'wireless', 'ethernet', 'other'
+# (positively virtual, cellular or non-network) or 'unknown' (no positive evidence).
+function Get-AdapterMediaType {
+    param($Adapter)
+    if ($null -eq $Adapter) { return 'unknown' }
+    $media = "$($Adapter.MediaType) $($Adapter.PhysicalMediaType)"
+    $ndis = [int]$Adapter.NdisPhysicalMedium
+    # Virtual, cellular, explicit-unknown and non-network come first: such a NIC is
+    # never a Wi-Fi or wired target, whatever its media string says.
+    if ($Adapter.Virtual -eq $true -or $Adapter.HardwareInterface -eq $false -or
+        $media -match 'WWAN|Wireless WAN|Cellular|Mobile Broadband|Tunnel|Loopback|Unknown' -or $ndis -eq 7) {
+        return 'other'
+    }
+    # Metadata spellings: dotted ('802.11', 'Native 802.11') and underscore ('Native802_11',
+    # '802_3'). NDIS 9 = Native802_11, 1 = WirelessLan; NDIS 14 = 802_3. Numeric NDIS
+    # applies when the string is absent.
+    if ($media -match '802[._]11' -or $ndis -in @(1, 9)) { return 'wireless' }
+    if ($media -match '802[._]3(?![0-9])' -or $ndis -eq 14) { return 'ethernet' }
+    return 'unknown'
+}
+
+# Test-ApipaAdapter — does this adapter hold a link-local 169.253/169.254 IPv4 address?
+function Test-ApipaAdapter {
+    param($Adapter)
+    $ips = Get-NetIPAddress -InterfaceIndex $Adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+    return [bool]($ips | Where-Object { $_.IPAddress -match '^169\.25[34]\.' })
+}
+
+# Select-SimAdapter — deterministic single target of one media type: Up first, then
+# Disconnected, then the rest, ties broken by name. -SkipApipa excludes management NICs
+# (169.253/169.254 address) REGARDLESS of status, so a disabled management NIC never
+# becomes the sim target. Ordinary Down/Disconnected NICs stay eligible for recovery.
+function Select-SimAdapter {
+    param([string]$Media, [switch]$SkipApipa)
+    Get-NetAdapter -ErrorAction SilentlyContinue |
+        Where-Object { (Get-AdapterMediaType -Adapter $_) -eq $Media } |
+        Where-Object { -not ($SkipApipa -and (Test-ManagementAdapter -Adapter $_)) } |
+        Sort-Object @{ Expression = { if ($_.Status -eq 'Up') { 0 } elseif ($_.Status -eq 'Disconnected') { 1 } else { 2 } } }, Name |
+        Select-Object -First 1
+}
+
 function Get-WlanAdapter {
-    $a = Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
-         Where-Object { $_.Status -ne 'Disabled' -and ($_.InterfaceDescription -match 'Wi-?Fi|Wireless|802\.11|WLAN' -or $_.Name -match 'Wi-?Fi|Wireless|WLAN') } |
-         Select-Object -First 1
+    $a = Select-SimAdapter -Media 'wireless'
     if ($a) { $a.Name } else { '' }
 }
 function Get-EthAdapter {
-    $a = Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
-         Where-Object { $_.Status -ne 'Disabled' -and ($_.InterfaceDescription -match 'Ethernet|GBE|Realtek|Intel.*(I2|I3|82|Ethernet)' -and $_.InterfaceDescription -notmatch 'Wi-?Fi|Wireless|802\.11') } |
-         Select-Object -First 1
+    $a = Select-SimAdapter -Media 'ethernet' -SkipApipa
     if ($a) { $a.Name } else { '' }
+}
+
+# Test-SimAdapterEnableAllowed — startup brings adapters online, but a wired or unknown
+# client must not enable a Wi-Fi radio. Management NICs are always enabled.
+function Test-SimAdapterEnableAllowed {
+    param($Adapter, [string]$Phy)
+    if (Test-ManagementAdapter -Adapter $Adapter) { return $true }
+    if ((Get-AdapterMediaType -Adapter $Adapter) -eq 'wireless' -and $Phy -cne 'wireless') { return $false }
+    return $true
+}
+
+# Test-ManagementAdapter — an adapter holding a 169.253/169.254 address is a known
+# management NIC: never the sim target, never disabled by the sim. This is the address
+# test, NOT the default-route NIC, because a wired default route is often the uplink.
+function Test-ManagementAdapter {
+    param($Adapter)
+    if ($null -eq $Adapter) { return $false }
+    return ((Get-AdapterMediaType -Adapter $Adapter) -eq 'ethernet' -and (Test-ApipaAdapter -Adapter $Adapter))
 }
 function Get-DefaultRouteIfIndex {
     $r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
@@ -127,14 +186,15 @@ function Get-PhyType {
     if ($null -eq $idx) { return 'unknown' }
     # never classify off an APIPA-only (169.254) interface
     $hasReal = Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-               Where-Object { $_.IPAddress -notmatch '^169\.254\.' }
+               Where-Object { $_.IPAddress -notmatch '^169\.25[34]\.' }
     if (-not $hasReal) { return 'unknown' }
     $ad = Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue
     if (-not $ad) { return 'unknown' }
-    if ($ad.InterfaceDescription -match 'Wi-?Fi|Wireless|802\.11|WLAN' -or $ad.Name -match 'Wi-?Fi|Wireless|WLAN') {
-        return (Get-WifiStandard)
-    }
-    return 'ethernet'
+    # Same classifier as Get-WlanAdapter / Get-EthAdapter (metadata, not names).
+    $media = Get-AdapterMediaType -Adapter $ad
+    if ($media -eq 'wireless') { return (Get-WifiStandard) }
+    if ($media -eq 'ethernet') { return 'ethernet' }
+    return 'unknown'
 }
 # Negotiated 802.11 standard from `netsh wlan show interfaces` (Radio type row).
 function Get-WifiStandard {
@@ -194,6 +254,39 @@ function Get-SimOverrides {
         if (-not [string]::IsNullOrEmpty($v)) { $out[$k] = $v }
     }
     $out
+}
+
+# Apply the provisioned USB type last; the legacy file is data, never a script.
+function Get-EffectiveSimPhy {
+    param([string]$Current, [string]$Path = (Join-Path $script:ScriptsRoot 'usb-phy-override.conf'))
+    $script:usb_sim_phy = ''
+    $value = $Current
+    if ([string]::IsNullOrEmpty($value)) { $value = 'wireless' }
+    if (Test-Path -LiteralPath $Path) {
+        $script:usb_sim_phy = 'unknown'
+        try {
+            $raw = [IO.File]::ReadAllText($Path)
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            Write-SimLog '[phy] unreadable USB hint; network actions disabled'
+            return 'unknown'
+        }
+        $match = [regex]::Match($raw, '\Asim_phy=(wired|ethernet|wireless)(?:\r?\n)?\z')
+        if (-not $match.Success) {
+            Write-SimLog '[phy] invalid USB hint; network actions disabled'
+            return 'unknown'
+        }
+        $value = $match.Groups[1].Value
+        $script:usb_sim_phy = if ($value -ceq 'wired') { 'ethernet' } else { $value }
+    }
+    switch -CaseSensitive ($value) {
+        'wired' { return 'ethernet' }
+        'ethernet' { return 'ethernet' }
+        'wireless' { return 'wireless' }
+        default {
+            Write-SimLog '[phy] invalid transport configuration; network actions disabled'
+            return 'unknown'
+        }
+    }
 }
 
 # ── JSON string escaping ─────────────────────────────────────────────────────

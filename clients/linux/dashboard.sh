@@ -124,6 +124,8 @@ refresh_config() {
   www_discover=$(get_value "$simulation_id" 'www_discover')
   collab=$(get_value "$simulation_id" 'collab')
   apply_overrides
+  # Canonical sim_phy after overrides (USB hint last); invalid -> unknown, logged by the resolver.
+  resolve_sim_phy || true
 }
 refresh_config
 #------------------------------------------------------------

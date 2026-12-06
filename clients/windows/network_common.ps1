@@ -42,24 +42,25 @@ if ($null -eq $script:ReconnectFails) { $script:ReconnectFails = 0 }
 # Linux _RADIO_CYCLE_AFTER=5.
 $script:RadioCycleAfter = 5
 
-# Adapter selectors shared by the orchestrator and lifecycle simulations.
+# Adapter selectors shared by the orchestrator and lifecycle simulations. Both use
+# the shared classifier in common.ps1 (hardware metadata, not the interface name).
 function Get-WifiAdapter {
-    Get-NetAdapter -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.Name -match 'wi-fi|wireless|wlan' -or
-            $_.InterfaceDescription -match 'wi-fi|wireless|wlan|802\.11'
-        } |
-        Sort-Object @{ Expression = { if ($_.Status -eq 'Up') { 0 } elseif ($_.Status -eq 'Disconnected') { 1 } else { 2 } } }, Name |
-        Select-Object -First 1
+    Select-SimAdapter -Media 'wireless'
 }
 
 function Get-EthernetAdapter {
-    Get-NetAdapter -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.Name -match 'ethernet|eth' -or $_.InterfaceDescription -match 'ethernet|gigabit'
-        } |
-        Sort-Object @{ Expression = { if ($_.Status -eq 'Up') { 0 } elseif ($_.Status -eq 'Disconnected') { 1 } else { 2 } } }, Name |
-        Select-Object -First 1
+    Select-SimAdapter -Media 'ethernet' -SkipApipa
+}
+
+# Test-WifiAllowed — may this client touch the Wi-Fi radio at all? Only when the
+# configured PHY is exactly 'wireless' AND a native Wi-Fi adapter exists. An unset PHY
+# counts as wireless so a standalone helper keeps its old behaviour. Connect-Wifi and
+# Manage-Connection check this first, so a wired client never enables or cycles a radio.
+function Test-WifiAllowed {
+    $phy = $script:sim_phy
+    if ([string]::IsNullOrWhiteSpace($phy)) { $phy = 'wireless' }
+    if ($phy -cne 'wireless') { return $false }
+    return ($null -ne (Get-WifiAdapter))
 }
 
 # ---------------------------------------------------------------------------- #

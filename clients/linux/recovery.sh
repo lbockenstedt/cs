@@ -28,6 +28,12 @@ version=0.01
 manage_connection() {
   local action="$1" wait_time="$2" reset="${3:-}" scan_cap="${4:-}" track="${5:-1}"
   local target_ssid
+  # Wi-Fi guard first: a wired or no-radio sim must not scan, associate, cycle the
+  # radio, change a profile or count a reconnect failure. Checked before the SSID.
+  if ! _wifi_allowed; then
+    echo "  [connect] Wi-Fi not allowed (sim_phy=${sim_phy:-unset}, wladapter=${wladapter:-none}) — skipping ${action}" | tee -a ${LOG_FILE}
+    return 1
+  fi
   if ! target_ssid=$(_target_ssid); then
     echo "  [connect] no SSID assigned yet (awaiting spoke placement) — skipping ${action}" | tee -a ${LOG_FILE}
     return 1

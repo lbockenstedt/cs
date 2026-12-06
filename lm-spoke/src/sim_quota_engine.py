@@ -1107,14 +1107,27 @@ class SimQuotaEngine:
         """Media types ("wired"/"wireless") present in this client's self-
         reported adapter inventory (``c["adapters"]``, from the heartbeat —
         see client_registry.apply_status). Empty set = no inventory reported
-        yet (fresh client, or a client-sim build that predates this field)."""
+        yet (fresh client, or a client-sim build that predates this field).
+
+        A certified USB media hint in the client's reported config narrows the
+        inventory: ``ethernet`` keeps only "wired", ``wireless`` only
+        "wireless", and ``unknown`` or a malformed hint keeps nothing. The
+        result is always a subset of the adapters actually reported, so a hint
+        can never create media the client does not have. No hint keeps the full
+        inventory, as before."""
         # Collect wired/wireless from each adapter.
         media = set()
         for a in (c.get("adapters") or []):
             m = (a or {}).get("media_type")
             if m in ("wired", "wireless"):
                 media.add(m)
-        return media
+        import sim_config  # local import: sim_config imports sim_quota, not this module
+        hint = sim_config.usb_phy_from_config(c.get("config"))
+        if hint is None:
+            return media
+        if hint == "unknown":
+            return set()
+        return media & {"wired" if hint == "ethernet" else "wireless"}
 
     def _media_ok(self, c: Dict[str, Any], sim_id: str) -> bool:
         """Media gate: SIM_META tags assoc_fail/ssidpw_fail "wireless" (no
