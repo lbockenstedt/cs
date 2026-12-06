@@ -47,7 +47,6 @@ gsettings set org.gnome.desktop.interface enable-animations false 2>/dev/null ||
 xset s noblank
 xset -dpms
 xset s off
-sudo rfkill unblock wifi; sudo rfkill unblock all
 #------------------------------------------------------------
 #Calling config parser script
 #------------------------------------------------------------
@@ -152,6 +151,9 @@ tempvar=$(get_value $username 'repo_location')
 if [[ -n ${tempvar} ]]; then repo_location=$tempvar; fi
 tempvar=$(get_value $username 'sim_phy')
 if [[ -n ${tempvar} ]]; then sim_phy=$tempvar; fi
+# Canonical sim_phy after the username override (USB hint last); an invalid value
+# becomes unknown and the resolver logs why.
+resolve_sim_phy || true
 #------------------------------------------------------------
 #Configuring Syslog Server
 #------------------------------------------------------------
@@ -209,7 +211,7 @@ detect_wlan_adapter
 detect_eth_adapter
 if [[ -n ${wladapter} ]]; then echo WLAN Adapter name $wladapter | tee -a /usr/local/scripts/sim.log; fi
 if [[ -n ${eadapter} ]]; then echo Wired Adapter name $eadapter | tee -a /usr/local/scripts/sim.log; fi
-if [[ -n ${wladapter} ]]; then sudo ip link set dev $wladapter up; fi
+if [[ "$sim_phy" == wireless && -n ${wladapter} ]]; then sudo rfkill unblock wifi; sudo ip link set dev "$wladapter" up; fi
 if [[ -n ${eadapter} ]]; then sudo ip link set dev $eadapter up; fi
 echo -----------------------------| tee -a /usr/local/scripts/sim.log
 #------------------------------------------------------------

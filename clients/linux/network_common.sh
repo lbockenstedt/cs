@@ -72,6 +72,8 @@ _ssid_auth() {
 # (each attempt is then a distinct AP event, not a cached profile reuse). Used
 # by the wrong-password / auth-fail loops and by the reset-adapter recovery path.
 delete_matching_connections() {
+  # Wired and no-radio sims own no Wi-Fi profiles, so they must never delete one.
+  _wifi_allowed || return 0
   while IFS= read -r conn; do
     [[ -n "$conn" ]] && sudo nmcli con del "$conn"
   done < <(nmcli -t -f NAME con show 2>/dev/null | grep 'PSK' || true)
@@ -99,6 +101,22 @@ _wifi_busy() {
 _is_wifi_connected() {
   [[ -n "${wladapter:-}" ]] || return 1
   nmcli -t -f DEVICE,STATE device status 2>/dev/null | grep -q "^${wladapter}:connected"
+}
+
+# _wifi_allowed — may this client drive Wi-Fi at all? Yes only when the sim's
+# intent is exactly "wireless" (an UNSET sim_phy defaults to wireless so legacy
+# standalone helpers keep working), $wladapter is a single token, and, when the
+# media-type helper exists, that adapter really is wireless. Wired, unknown and
+# no-radio clients get 1, so every scan, association, radio cycle and profile
+# change is skipped. It never rewrites the configured transport; it only decides
+# whether Wi-Fi may be touched.
+_wifi_allowed() {
+  [[ "${sim_phy-wireless}" == "wireless" ]] || return 1
+  [[ -n "${wladapter:-}" && "$wladapter" != *[[:space:]]* ]] || return 1
+  if declare -F _adapter_media_type >/dev/null; then
+    [[ "$(_adapter_media_type "$wladapter")" == wireless ]] || return 1
+  fi
+  return 0
 }
 
 # _wait_radio_ready — poll until the wifi radio leaves the post-power-on
@@ -227,12 +245,12 @@ _wait_gateway() {
   return 1
 }
 
-# ea_is_mgmt — is the wired ($eadapter) interface currently carrying a 169.253.*
+# ea_is_mgmt — is the wired ($eadapter) interface currently carrying a 169.253.* or 169.254.*
 # link-local management IP? Such an IP means this interface is the out-of-band
 # management path and must NEVER be shut down (the sim would strand the box).
 # Used to guard ea_down and the (currently disabled) offline-window link-down.
 ea_is_mgmt() {
-  [[ -n "$eadapter" ]] && ip -4 addr show dev "$eadapter" 2>/dev/null | grep -q "169\.253\."
+  [[ -n "$eadapter" ]] && ip -4 addr show dev "$eadapter" 2>/dev/null | grep -q "169\.25[34]\."
 }
 
 # ea_down — shut down the wired adapter, UNLESS it's carrying a management IP

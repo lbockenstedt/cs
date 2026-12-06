@@ -31,7 +31,7 @@ if (-not $firefoxCommand) {
 }
 
 try {
-    Start-Process -FilePath $firefoxCommand.Source -ArgumentList '--headless', $url -WindowStyle Hidden | Out-Null
+    Start-Process -FilePath $firefoxCommand.Source -ArgumentList '--headless', $url -WindowStyle Hidden -Wait -ErrorAction Stop | Out-Null
 } catch {
     "Failed to launch Firefox: $($_.Exception.Message)" | Tee-Object -FilePath $debugPath -Append | Tee-Object -FilePath $logPath -Append | Out-Null
 }

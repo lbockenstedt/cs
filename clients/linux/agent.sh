@@ -392,7 +392,7 @@ def fallback_status():
         "active_simulations": [],
         "errors": [],
         "adapters": [],
-        "config": {},
+        "config": {"sim_phy": "unknown"},
         "has_usb": detect_has_usb(),
         **_iot_fields(),
     }

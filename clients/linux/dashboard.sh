@@ -124,6 +124,8 @@ refresh_config() {
   www_discover=$(get_value "$simulation_id" 'www_discover')
   collab=$(get_value "$simulation_id" 'collab')
   apply_overrides
+  # Canonical sim_phy after overrides (USB hint last); invalid -> unknown, logged by the resolver.
+  resolve_sim_phy || true
 }
 refresh_config
 #------------------------------------------------------------
@@ -265,10 +267,23 @@ sys.stdout.write(json.dumps(d))' 2>/dev/null)
         [[ "$ssidpw_fail" == "on" ]] && active_sims+=("ssidpw_fail")
         [[ "$auth_fail"   == "on" ]] && active_sims+=("auth_fail")
         [[ "$mac_auth_fail" == "on" ]] && active_sims+=("mac_auth_fail")
+        # Fresh transport readiness (presence only). An unready transport claims no
+        # active sims; the configured flags stay in config for diagnostics.
+        local transport_ready=false transport_json=false stop_errors="[]"
+        if sim_transport_available; then transport_ready=true; transport_json=true; fi
+        if [[ "$transport_ready" != true ]]; then
+          # Stop standard workers before this unavailable report. A stop that leaves a
+          # worker running is surfaced in the payload's errors, not silently dropped.
+          active_sims=()
+          stop_standard_sims || stop_errors='["standard sims still running after stop"]'
+        fi
         if [[ ${#active_sims[@]} -gt 0 ]]; then
           active_sims_json=$(printf '"%s",' "${active_sims[@]}" | sed 's/,$//')
           active_sims_json="[$active_sims_json]"
         fi
+        # Real fresh adapter inventory (not a placeholder), so a valid-hint client
+        # can qualify for media sims before its first sim-loop status file exists.
+        detect_adapter_inventory
         local ssid_json="null"
         [[ -n "$connected_ssid" ]] && ssid_json="\"$connected_ssid\""
         payload="{
@@ -280,13 +295,18 @@ sys.stdout.write(json.dumps(d))' 2>/dev/null)
           \"gateway_reachable\": $gateway_reachable,
           \"active_simulations\": $active_sims_json,
           \"config\": {
+            \"sim_phy\": \"$(json_escape "$sim_phy")\",
+            \"usb_sim_phy\": \"$(json_escape "$usb_sim_phy")\",
+            \"sim_transport_ready\": $transport_json,
+            \"dns_fail\": \"$(json_escape "$dns_fail")\",
+            \"auth_fail\": \"$(json_escape "$auth_fail")\",
             \"kill_switch\": \"$kill_switch\",
             \"sim_load\": \"$sim_load\",
             \"ssid\": \"$ssid\",
             \"wsite\": \"$wsite\"
           },
-          \"errors\": [],
-          \"adapters\": []
+          \"errors\": $stop_errors,
+          \"adapters\": ${adapters_json:-[]}
         }"
       fi
 

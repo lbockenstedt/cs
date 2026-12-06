@@ -7,6 +7,10 @@ sim_version_banner 'rogue_dns.sh' '0.01'
 process_ini_file '/usr/local/scripts/simulation.conf'
 log=/usr/local/scripts/sim.log
 state_file=/usr/local/scripts/rogue_dns.state
+# --restore-only: the orchestrator's recovery pass after a forced stop. Roll a saved
+# static state back to DHCP, then exit; never start a fresh simulation.
+restore_only=false
+[[ "${1:-}" == --restore-only ]] && restore_only=true
 rogue_dns_server=$(get_value 'address' 'rogue_dns_server')
 rogue_dns_dhcp_interval=$(get_value 'simulation' 'rogue_dns_dhcp_interval')
 rogue_dns_duration=$(get_value 'simulation' 'rogue_dns_duration')
@@ -59,7 +63,9 @@ PY
     restore_dhcp
     exit $?
   fi
+  [[ $restore_only == true ]] && exit 0
 else
+  [[ $restore_only == true ]] && exit 0
   write_state dhcp || exit 1
   exit 0
 fi

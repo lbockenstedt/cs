@@ -358,6 +358,56 @@ def pure_bucket_profile(
     return resolve_profile(hostname, sim_conf, _new_parser())["profile"]
 
 
+# The exact spellings a client may report as its certified USB media type. The
+# legacy spelling "wired" is accepted and means Ethernet.
+_USB_PHY_CANON = {
+    "wired": "ethernet",
+    "ethernet": "ethernet",
+    "wireless": "wireless",
+    "unknown": "unknown",
+}
+
+
+def usb_phy_from_config(reported_config: Any) -> Optional[str]:
+    """Validated USB media hint from a client's reported ``config``.
+
+    Returns ``None`` when no hint was reported: the config is absent, or its
+    ``usb_sim_phy`` is absent or the empty string. Otherwise returns
+    ``"ethernet"``, ``"wireless"`` or ``"unknown"``. Only the exact spellings
+    ``wired``, ``ethernet``, ``wireless`` and ``unknown`` are accepted. Case or
+    whitespace variants, non-strings (bool, number, list, dict) and a config
+    that is not a mapping all fail closed to ``"unknown"``.
+
+    The raw reported value is never logged, only its type name, so an unsafe
+    payload cannot reach the logs.
+    """
+    if reported_config is None:
+        return None
+    if not isinstance(reported_config, dict):
+        logger.warning("usb_sim_phy ignored: client config is %s, not a mapping; "
+                       "failing closed to unknown", type(reported_config).__name__)
+        return "unknown"
+    raw = reported_config.get("usb_sim_phy")
+    if "usb_sim_phy" not in reported_config or raw == "":
+        return None
+    if isinstance(raw, str) and raw in _USB_PHY_CANON:
+        return _USB_PHY_CANON[raw]
+    logger.warning("usb_sim_phy ignored: invalid %s hint; failing closed to unknown",
+                   "string" if isinstance(raw, str) else type(raw).__name__)
+    return "unknown"
+
+
+def _apply_usb_hint(cfg: Dict[str, Any], hint: Optional[str]) -> None:
+    """Make a validated USB hint the effective ``sim_phy`` and keep it as evidence.
+
+    A ``None`` hint changes nothing, so legacy clients keep their profile value.
+    """
+    if hint is None:
+        return
+    cfg["sim_phy"] = hint
+    cfg["usb_sim_phy"] = hint
+
+
 def effective_client_fields(
     hostname: str,
     sim_conf: Optional[configparser.ConfigParser],
@@ -380,9 +430,13 @@ def effective_client_fields(
     the two Clients views never diverge."""
     # Start from the client's reported values.
     sim_id = reported_sim_id or ""
-    cfg = dict(reported_config or {})
+    # A certified USB media hint is validated once and applied last, after the
+    # profile and sim-toggle resolution below. It applies even without sim_conf.
+    usb_hint = usb_phy_from_config(reported_config)
+    cfg = dict(reported_config) if isinstance(reported_config, dict) else {}
     # No config to resolve against: keep the reported values.
     if sim_conf is None:
+        _apply_usb_hint(cfg, usb_hint)
         return sim_id, cfg
     # Resolve the profile from the hostname.
     try:
@@ -414,6 +468,8 @@ def effective_client_fields(
     # Any resolve error keeps the reported values.
     except Exception:  # noqa: BLE001 — degrade to reported values
         pass
+    # Certified USB type wins over bucket, global and profile sim_phy.
+    _apply_usb_hint(cfg, usb_hint)
     # Return the bucket and config.
     return sim_id, cfg
 

@@ -23,6 +23,7 @@
 # Needs elevation for the broadcast-enabled UDP socket; the sim runs elevated.  #
 # Target: Windows PowerShell 5.1 (Desktop).                                     #
 # ============================================================================ #
+param([string]$Phy = '')
 . 'C:\Scripts\ini-parser.ps1'
 . 'C:\Scripts\common.ps1'
 
@@ -35,15 +36,32 @@ Get-Date | Tee-Object -FilePath $debugPath -Append | Out-Null
 $global:iniConfig = Parse-IniFile 'C:\Scripts\simulation.conf'
 Write-SimVersionBanner 'dhcp_fail' $version
 
-# ── resolve the active uplink adapter — wifi first, then wired (mirror sh) ────
-$iface = Get-WlanAdapter
-if ([string]::IsNullOrEmpty($iface)) { $iface = Get-EthAdapter }
-if ([string]::IsNullOrEmpty($iface)) {
-    # last resort: whatever owns the default route
-    $idx = Get-DefaultRouteIfIndex
-    if ($null -ne $idx) {
-        $ad = Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue
-        if ($ad) { $iface = $ad.Name }
+# ── resolve the active uplink adapter ────────────────────────────────────────
+# A -Phy from the parent, or the USB hint file, is explicit intent: use that media
+# only, never the other media or the default-route/management NIC. With neither,
+# keep the legacy standalone pick (wifi first, then wired, then default route).
+$usbHintPath = 'C:\Scripts\usb-phy-override.conf'
+$iface = $null
+if (-not [string]::IsNullOrEmpty($Phy) -or (Test-Path -LiteralPath $usbHintPath)) {
+    $resolvedPhy = Get-EffectiveSimPhy -Current $Phy -Path $usbHintPath
+    switch ($resolvedPhy) {
+        'ethernet' { $iface = Get-EthAdapter }
+        'wireless' { $iface = Get-WlanAdapter }
+        default {
+            Write-SimLog "$(Get-Date) dhcp_fail: unresolved PHY '$Phy' — exiting"
+            exit 1
+        }
+    }
+} else {
+    $iface = Get-WlanAdapter
+    if ([string]::IsNullOrEmpty($iface)) { $iface = Get-EthAdapter }
+    if ([string]::IsNullOrEmpty($iface)) {
+        # last resort: whatever owns the default route
+        $idx = Get-DefaultRouteIfIndex
+        if ($null -ne $idx) {
+            $ad = Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue
+            if ($ad) { $iface = $ad.Name }
+        }
     }
 }
 if ([string]::IsNullOrEmpty($iface)) {
