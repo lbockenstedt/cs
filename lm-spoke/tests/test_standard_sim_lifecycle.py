@@ -1004,7 +1004,7 @@ def test_windows_invocation_match_is_the_real_argv_not_logged_text(tmp_path):
         "other_script_suffix": (r"powershell.exe -Command . 'C:\Scripts\dns_fail.ps1.bak'", False),
     }
     lines = "\n".join(
-        f"$r['{name}'] = Test-StandardSimInvocation -CommandLine '{cmd.replace("'", "''")}' -Token (Get-StandardSimInvokeToken -ScriptRoot 'C:\\Scripts' -ScriptName '{'dhcp_fail.ps1' if 'phy' in name else 'www_traffic.ps1' if name == 'bare_command' else 'dns_fail.ps1'}')"
+        f"""$r['{name}'] = Test-StandardSimInvocation -CommandLine '{cmd.replace("'", "''")}' -Token (Get-StandardSimInvokeToken -ScriptRoot 'C:\\Scripts' -ScriptName '{'dhcp_fail.ps1' if 'phy' in name else 'www_traffic.ps1' if name == 'bare_command' else 'dns_fail.ps1'}')"""
         for name, (cmd, _) in cases.items())
     body = "$r = [ordered]@{}\n" + lines + "\n$r | ConvertTo-Json -Compress"
     out = _pwsh(tmp_path, _ps_source(FULL_SNAPSHOT, body))
