@@ -886,7 +886,7 @@ function Invoke-WebRequest {
     functions = "\n".join(_function(common, n) for n in (
         "Test-StandardSimInvocation", "Get-StandardSimInvokeToken", "Get-StandardSimTree", "Stop-StandardSims", "Get-StandardSimSurvivors"))
     simulation_fns = "\n".join(_function(simulation, n) for n in (
-        "Convert-ToSingleQuotedLiteral", "Test-ScriptRunning", "Run-Simulation", "Send-Status",
+        "Convert-ToSingleQuotedLiteral", "Test-ScriptRunning", "Run-Simulation", "Add-StatusError", "Send-Status",
         "Restore-RogueDnsState"))
     return fakes + array.group(0) + functions + "\n" + simulation_fns + "\n" + keep_line + body
 
@@ -1075,6 +1075,33 @@ Send-Status -Iteration 0
     out = _pwsh(tmp_path, _ps_source(FULL_SNAPSHOT, body))
     assert out["events"][-1] == "POST" and out["ready"] is False
     assert out["errors"] == ["standard sims still running after stop"]
+
+
+@pytest.mark.parametrize("recovered_ready", [False, True])
+def test_windows_status_cleanup_errors_deduplicate_and_clear_after_recovery(tmp_path, recovered_ready):
+    """Failed cleanup is current, not permanent, and unrelated diagnostics survive."""
+    body = """
+$script:statusErrors = @('unrelated diagnostic')
+$script:noop = $true
+$script:web_server = 'on'; $script:server_url = 'https://example.invalid'
+$hostname = 'h'; $script:simulation_id = 's1'; $script:ready = $false
+Send-Status -Iteration 0
+Send-Status -Iteration 1
+$failedErrors = @($script:posted.errors)
+$script:noop = $false
+$script:events = @()
+""" + f"$script:ready = ${str(recovered_ready).lower()}\n" + """
+Send-Status -Iteration 2
+""" + _out({"failedErrors": "@($failedErrors)", "errors": "@($script:posted.errors)",
+             "ready": "$script:posted.config.sim_transport_ready", "events": "@($script:events)"})
+    out = _pwsh(tmp_path, _ps_source(FULL_SNAPSHOT, body))
+    assert out["failedErrors"] == ["unrelated diagnostic", "standard sims still running after stop"]
+    assert out["errors"] == ["unrelated diagnostic"]
+    assert out["ready"] is recovered_ready
+    if recovered_ready:
+        assert out["events"] == ["POST"]
+    else:
+        assert out["events"][-1] == "POST" and len(out["events"]) > 1
 
 
 @pytest.mark.parametrize("running", [False, True], ids=["idle", "dns-running"])

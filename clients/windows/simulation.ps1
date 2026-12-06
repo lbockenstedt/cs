@@ -122,8 +122,9 @@ function Send-Status {
         $transportReady = [bool](Test-SimTransportAvailable)
         # Not ready: stop the standard workers BEFORE publishing the false status. A stop
         # that leaves workers running is reported in the payload's errors.
+        $script:statusErrors = @($script:statusErrors | Where-Object { $_ -ne 'standard sims still running after stop' })
         if (-not $transportReady -and -not (Stop-StandardSims -ScriptRoot $scriptRoot)) {
-            $script:statusErrors = @($script:statusErrors) + 'standard sims still running after stop'
+            Add-StatusError 'standard sims still running after stop'
         }
         $activeSimulations = @()
         foreach ($name in @('dns_fail','dns_latency','collab','iperf','download','www_traffic','www_discover','rogue_dns','rogue_dns_burst','ping_test','ssidpw_fail','auth_fail','mac_auth_fail','dhcp_fail','client_offline')) {
