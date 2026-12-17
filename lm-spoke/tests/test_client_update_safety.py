@@ -103,16 +103,23 @@ def test_copy_local_files_t3_catalog_gates_on_failure():
     assert "_copy_ok=false" in t3_block
     assert "catalog.py" in t3_block
     assert "iot_catalog.json" in t3_block
+    # Accept any of the three supported layouts (sibling, nested, root).
+    assert "src_dir/../t3" in t3_block or "src_dir/t3" in t3_block or "src_dir/catalog.py" in t3_block
 
 
 def test_github_fallback_t3_gates_on_failure():
     """GitHub fallback T3 copies set _gh_ok=false on cp failure."""
-    # The GitHub fallback T3 block is inside the linux/ copy section
-    gh_section = UPDATE_SH[UPDATE_SH.index("# T3 IoT-fleet data: catalog.py + iot_catalog.json are required"):]
-    gh_t3 = gh_section[:gh_section.index("# Required: cs_supervise.py and rogue_dns")]
+    # The GitHub fallback T3 block is inside the linux/ copy section.
+    # Find the GitHub-specific T3 comment (contains "Accept both layouts")
+    # and slice to the end of the GitHub fallback T3 section.
+    gh_start = UPDATE_SH.index("# T3 IoT-fleet data: catalog.py + iot_catalog.json are required.\n")
+    gh_end = UPDATE_SH.index("else", gh_start)  # 'else' after the T3 block ends the GitHub copy
+    gh_t3 = UPDATE_SH[gh_start:gh_end]
     assert "_gh_ok=false" in gh_t3
     assert "catalog.py" in gh_t3
     assert "iot_catalog.json" in gh_t3
+    # Accept both layout comments (t3/ and linux/t3/).
+    assert "linux/t3" in gh_t3 or "t3/" in gh_t3
 
 
 def test_api_cache_reseed_tracks_per_file_failures():

@@ -391,20 +391,27 @@ copy_local_files() {
         _copy_ok=false
     fi
     # T3 IoT-fleet data: catalog.py + iot_catalog.json are required for IoT.
-    # Sibling clients/t3 tree is the single source of truth for the IoT device
-    # fleet; iot_sim.sh (a linux .sh, synced above) reads them from
-    # /usr/local/scripts.  If the T3 sibling is missing or cp fails, gate.
-    for _iot in "$src_dir/../t3/catalog.py" "$src_dir/../t3/iot_catalog.json"; do
-        if [[ -f "$_iot" ]]; then
-            cp --remove-destination "$_iot" /usr/local/scripts/ || {
-                echo "ERROR: failed to copy $(basename "$_iot") — aborting VERSION commit" | tee -a "$debug" "$log"
-                _copy_ok=false
-            }
-        else
-            echo "ERROR: required T3 file $(basename "$_iot") missing from $src_dir/../t3/ — aborting VERSION commit" | tee -a "$debug" "$log"
-            _copy_ok=false
+    # Accept three sibling/root layouts (one must be complete):
+    #   $src_dir/../t3/catalog.py + $src_dir/../t3/iot_catalog.json
+    #   $src_dir/t3/catalog.py     + $src_dir/t3/iot_catalog.json
+    #   $src_dir/catalog.py        + $src_dir/iot_catalog.json
+    _t3_found=false
+    for _layout in "$src_dir/../t3" "$src_dir/t3" "$src_dir"; do
+        if [[ -f "$_layout/catalog.py" && -f "$_layout/iot_catalog.json" ]]; then
+            _t3_found=true
+            for _iot in "$_layout/catalog.py" "$_layout/iot_catalog.json"; do
+                cp --remove-destination "$_iot" /usr/local/scripts/ || {
+                    echo "ERROR: failed to copy $(basename "$_iot") — aborting VERSION commit" | tee -a "$debug" "$log"
+                    _copy_ok=false
+                }
+            done
+            break
         fi
     done
+    if [[ "$_t3_found" != true ]]; then
+        echo "ERROR: required T3 files (catalog.py + iot_catalog.json) missing from any layout — aborting VERSION commit" | tee -a "$debug" "$log"
+        _copy_ok=false
+    fi
     # .json data files that arrive by NAME in src_dir (the API/content-hash tier
     # downloads iot_catalog.json into tmp_web via /api/scripts/list). The local-
     # install/GitHub tiers get it from the t3 sibling above instead.
@@ -424,7 +431,12 @@ copy_local_files() {
         [[ "$(basename "$_t")" == "kill_switch.txt" ]] && continue
         filtered_txt+=("$_t")
     done
-    (( ${#filtered_txt[@]} )) && cp --remove-destination "${filtered_txt[@]}" /usr/local/scripts/
+    for _t in "${filtered_txt[@]}"; do
+        cp --remove-destination "$_t" /usr/local/scripts/ || {
+            echo "ERROR: failed to copy $(basename "$_t") — aborting VERSION commit" | tee -a "$debug" "$log"
+            _copy_ok=false
+        }
+    done
     # Deploy .desktop files to the user autostart dir (~/.config/autostart/).
     # LXDE/Pi OS reads both /etc/xdg/autostart/ (system, root-owned) and
     # ~/.config/autostart/ (user, no sudo needed). User dir takes precedence,
@@ -978,7 +990,9 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                     [[ "$_t" == "kill_switch.txt" ]] && continue
                     _filtered_txt+=("$_t")
                 done
-                (( ${#_filtered_txt[@]} )) && cp --remove-destination "${_filtered_txt[@]}" /usr/local/scripts/
+                for _t in "${_filtered_txt[@]}"; do
+                    cp --remove-destination "$_t" /usr/local/scripts/ || _gh_ok=false
+                done
                 for _f in "${py_files[@]}"; do
                     cp --remove-destination "$_f" /usr/local/scripts/ || _gh_ok=false
                 done
@@ -994,19 +1008,24 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                     _gh_ok=false
                 fi
                 # T3 IoT-fleet data: catalog.py + iot_catalog.json are required.
-                # Sibling t3 tree is the single source of truth for the IoT
-                # device fleet; if missing or cp fails, gate.
-                for _gh_t3 in "t3/catalog.py" "t3/iot_catalog.json"; do
-                    if [[ -f "$_gh_t3" ]]; then
-                        cp --remove-destination "$_gh_t3" /usr/local/scripts/ || {
-                            echo "ERROR: failed to copy $_gh_t3 — aborting GitHub sync" | tee -a "$debug" "$log"
-                            _gh_ok=false
-                        }
-                    else
-                        echo "ERROR: required T3 file $_gh_t3 missing — aborting GitHub sync" | tee -a "$debug" "$log"
-                        _gh_ok=false
+                # Accept both layouts: t3/ (sibling of linux/) and linux/t3/ (inside linux/).
+                _gh_t3_found=false
+                for _gh_t3_layout in "t3" "linux/t3"; do
+                    if [[ -f "$_gh_t3_layout/catalog.py" && -f "$_gh_t3_layout/iot_catalog.json" ]]; then
+                        _gh_t3_found=true
+                        for _gh_t3 in "$_gh_t3_layout/catalog.py" "$_gh_t3_layout/iot_catalog.json"; do
+                            cp --remove-destination "$_gh_t3" /usr/local/scripts/ || {
+                                echo "ERROR: failed to copy $_gh_t3 — aborting GitHub sync" | tee -a "$debug" "$log"
+                                _gh_ok=false
+                            }
+                        done
+                        break
                     fi
                 done
+                if [[ "$_gh_t3_found" != true ]]; then
+                    echo "ERROR: required T3 files (catalog.py + iot_catalog.json) missing from any GitHub layout — aborting GitHub sync" | tee -a "$debug" "$log"
+                    _gh_ok=false
+                fi
             else
                 echo "WARNING: linux directory not found" | tee -a "$debug"
                 _gh_ok=false
