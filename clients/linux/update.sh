@@ -904,7 +904,9 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
             echo "ERROR: API-cache re-seed FAILED (update pending)" | tee -a "$debug" "$log"
             touch "$_UPD_DIR/update.pending" 2>/dev/null || true
             source_found=true
-            remote_ver=
+            api_reseed_failed=true
+        else
+            api_reseed_failed=false
         fi
 
         # Version check before copying — skip if already at this version
@@ -913,7 +915,12 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
         echo "Version check: local=$local_ver remote=$remote_ver" | tee -a "$debug"
         _vcmp=""
         [[ -n "$remote_ver" ]] && _vcmp=$(_version_cmp "$remote_ver" "$local_ver")
-        if [[ -z "$remote_ver" ]]; then
+        if [[ "${api_reseed_failed:-false}" == true ]]; then
+            # Re-seed failed: do not run version branches (equal/different/burst)
+            # that could rm update.pending or copy from GitHub.
+            echo "Re-seed failed — skipping version branches; update.pending remains" | tee -a "$debug" "$log"
+            source_found=true
+        elif [[ -z "$remote_ver" ]]; then
             echo "remote VERSION empty — skipping sync" | tee -a "$debug" "$log"
         elif [[ "$_vcmp" == "equal" ]]; then
             echo "Already up to date (v$local_ver) — checking for config changes..." | tee -a "$debug" "$log"

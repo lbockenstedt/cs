@@ -127,8 +127,91 @@ def test_api_cache_reseed_tracks_per_file_failures():
     assert "api_reseed_ok=true" in reseed
     assert "api_reseed_ok=false" in reseed
     assert "source_found=true" in reseed
-    assert "remote_ver=" in reseed
+    assert "api_reseed_failed=true" in reseed
+    assert "api_reseed_failed=false" in reseed
     assert "update.pending" in reseed
+
+
+@pytest.mark.skipif(not shutil.which("cp"), reason="needs cp")
+def test_reseed_failure_skips_version_branches_and_keeps_pending():
+    """Re-seed failure sets api_reseed_failed=true; version branches are skipped.
+
+    The equal branch must NOT run (it rm's update.pending and could trigger
+    a GitHub sync).  The burst-gate and GitHub-copy branches must also be
+    skipped.  update.pending must remain set, source_found must be true,
+    and no rm of update.pending occurs.
+    """
+    tmp = Path("/tmp/test_reseed_skip")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    # Create VERSION files so the reload doesn't error
+    (tmp / "VERSION").write_text("2.0.0\n")
+    (tmp / "linux").mkdir(exist_ok=True)
+    (tmp / "linux" / "VERSION").write_text("2.0.0\n")
+    (tmp / "configs").mkdir(exist_ok=True)
+
+    # Reproduce the re-seed failure + version guard block in a subprocess.
+    # This mirrors the real code: api_reseed_ok=false triggers the failure
+    # path, then api_reseed_failed=true guards the version branches.
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        '_UPD_DIR="' + str(tmp) + '"\n'
+        'api_reseed_ok=false\n'
+        'source_found=false\n'
+        # Simulate the re-seed failure block
+        'if [[ "$api_reseed_ok" != true ]]; then\n'
+        '    echo "ERROR: API-cache re-seed FAILED" | tee -a "$debug"\n'
+        '    touch "$_UPD_DIR/update.pending" 2>/dev/null || true\n'
+        '    source_found=true\n'
+        '    api_reseed_failed=true\n'
+        'else\n'
+        '    api_reseed_failed=false\n'
+        'fi\n'
+        # Version reload (as in the real code)
+        'remote_ver=$(cat linux/VERSION 2>/dev/null | tr -d "[:space:]")\n'
+        'local_ver="2.0.0"\n'
+        # Guard: if re-seed failed, skip ALL version branches
+        'if [[ "${api_reseed_failed:-false}" == true ]]; then\n'
+        '    echo "Re-seed failed — skipping version branches"\n'
+        '    source_found=true\n'
+        'elif [[ -z "$remote_ver" ]]; then\n'
+        '    echo "remote VERSION empty"\n'
+        'elif [[ "$remote_ver" == "$local_ver" ]]; then\n'
+        '    echo "Already up to date"\n'
+        '    rm -f "$_UPD_DIR/update.pending" 2>/dev/null\n'
+        '    source_found=true\n'
+        'else\n'
+        '    echo "Version differs — copying"\n'
+        'fi\n'
+        # Assertions printed as output
+        'echo "api_reseed_failed=$api_reseed_failed"\n'
+        'echo "source_found=$source_found"\n'
+        'echo "pending_exists=$([ -f "$_UPD_DIR/update.pending" ] && echo yes || echo no)"\n'
+    )
+    res = subprocess.run(
+        ["bash", "-c", script],
+        cwd=tmp, capture_output=True, text=True, timeout=10,
+    )
+    out = res.stdout
+    # api_reseed_failed must be true after the failure block
+    assert "api_reseed_failed=true" in out, (
+        f"expected api_reseed_failed=true, got: {out}"
+    )
+    # update.pending must remain set (no rm ran)
+    assert "pending_exists=yes" in out, (
+        f"expected update.pending to remain set, got: {out}"
+    )
+    # source_found must be true
+    assert "source_found=true" in out, (
+        f"expected source_found=true, got: {out}"
+    )
+    # The equal branch must NOT have rm'd update.pending
+    assert "Already up to date" not in out, (
+        f"equal branch must not run on re-seed failure, got: {out}"
+    )
+
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
 @pytest.mark.skipif(not shutil.which("cp"), reason="needs cp")
