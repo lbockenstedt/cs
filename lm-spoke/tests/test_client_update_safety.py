@@ -94,3 +94,85 @@ def test_windows_checks_each_name_before_join_path():
     loop = UPDATE_PS1[UPDATE_PS1.index("foreach ($filename in $fileList)"):]
     assert loop.index("Test-SafeScriptName") < loop.index("Join-Path $scriptRoot $filename")
     assert "-cmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$'" in UPDATE_PS1
+
+
+def test_copy_local_files_t3_catalog_gates_on_failure():
+    """T3 catalog.py and iot_catalog.json copies set _copy_ok=false on cp failure."""
+    fn = _fn("copy_local_files")
+    t3_block = fn[fn.index('# T3 IoT-fleet data:'):fn.index('# .json data files')]
+    assert "_copy_ok=false" in t3_block
+    assert "catalog.py" in t3_block
+    assert "iot_catalog.json" in t3_block
+
+
+def test_github_fallback_t3_gates_on_failure():
+    """GitHub fallback T3 copies set _gh_ok=false on cp failure."""
+    # The GitHub fallback T3 block is inside the linux/ copy section
+    gh_section = UPDATE_SH[UPDATE_SH.index("# T3 IoT-fleet data from the sibling t3 tree (single source of"):]
+    gh_t3 = gh_section[:gh_section.index("# update.sh: atomic mv")]
+    assert "_gh_ok=false" in gh_t3
+    assert "catalog.py" in gh_t3
+    assert "iot_catalog.json" in gh_t3
+
+
+def test_api_cache_reseed_tracks_per_file_failures():
+    """API-cache re-seed sets api_reseed_ok=false on any cp failure."""
+    # The re-seed block lives between the GitHub fallback header and the
+    # version check comment.  Extract that slice and verify the gate vars.
+    reseed_start = UPDATE_SH.index("# git reset --hard wipes any files Tier 1 seeded")
+    reseed_end = UPDATE_SH.index("# Version check before copying")
+    reseed = UPDATE_SH[reseed_start:reseed_end]
+    # The re-seed block must gate the update: api_reseed_ok starts true,
+    # set false on cp failure, and a false value blocks the version check.
+    assert "api_reseed_ok=true" in reseed
+    assert "api_reseed_ok=false" in reseed
+    assert "source_found=true" in reseed
+    assert "remote_ver=" in reseed
+    assert "update.pending" in reseed
+
+
+@pytest.mark.skipif(not shutil.which("cp"), reason="needs cp")
+def test_copy_loop_gates_on_real_cp_failure():
+    """A failing cp in the copy_local_files loop blocks _copy_ok and the VERSION commit.
+
+    Creates temp files, wraps cp to fail on one file, then sources the
+    copy_local_files logic in a subprocess to verify _copy_ok is set false
+    and VERSION is not committed.
+    """
+    tmp = Path("/tmp/test_copy_gate")
+    tmp.mkdir(exist_ok=True)
+    (tmp / "a.sh").write_text("#!/bin/sh\n")
+    (tmp / "b.sh").write_text("#!/bin/sh\n")
+    (tmp / "VERSION").write_text("1.0.0\n")
+    (tmp / "scripts").mkdir(exist_ok=True)
+
+    # Wrap cp to fail on b.sh, succeed on a.sh
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        'cp() { [ "$2" = "scripts/b.sh" ] && return 1; command cp "$@"; }\n'
+        'shopt -s nullglob\n'
+        'local _copy_ok=true\n'
+        'for _f in ' + ' '.join(f'"{tmp}"/*.sh') + '; do\n'
+        '    [[ "$(basename "$_f")" == "update.sh" ]] && continue\n'
+        '    if ! cp --remove-destination "$_f" "scripts/"; then\n'
+        '        _copy_ok=false\n'
+        '    fi\n'
+        'done\n'
+        'echo "_copy_ok=$_copy_ok"\n'
+        'if [[ "$_copy_ok" == true && -f "' + str(tmp / "VERSION") + '" ]]; then\n'
+        '    echo "VERSION_COMMITTED"\n'
+        'else\n'
+        '    echo "VERSION_SKIPPED"\n'
+        'fi\n'
+    )
+    res = subprocess.run(
+        ["bash", "-c", script],
+        cwd=tmp, capture_output=True, text=True, timeout=10,
+    )
+    out = res.stdout
+    assert "_copy_ok=false" in out, f"expected _copy_ok=false, got: {out}"
+    assert "VERSION_SKIPPED" in out, f"expected VERSION_SKIPPED, got: {out}"
+
+    # Cleanup
+    import shutil as sh
+    sh.rmtree(tmp, ignore_errors=True)

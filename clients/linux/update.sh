@@ -390,7 +390,7 @@ copy_local_files() {
     # iot_sim.sh (a linux .sh, synced above) reads them from /usr/local/scripts.
     # Guarded by -f so an API-cache src_dir without the t3 sibling just skips them.
     for _iot in "$src_dir/../t3/catalog.py" "$src_dir/../t3/iot_catalog.json"; do
-        [[ -f "$_iot" ]] && cp --remove-destination "$_iot" /usr/local/scripts/
+        [[ -f "$_iot" ]] && { cp --remove-destination "$_iot" /usr/local/scripts/ || _copy_ok=false; }
     done
     # .json data files that arrive by NAME in src_dir (the API/content-hash tier
     # downloads iot_catalog.json into tmp_web via /api/scripts/list). The local-
@@ -844,16 +844,26 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
         # API-current versions and doesn't clobber per-device simulation.conf
         # with the repo template.
         API_CACHE="/usr/local/scripts/.api-cache"
+        api_reseed_ok=true
         if [[ -d "$API_CACHE" ]]; then
             echo "Re-seeding repo from API cache after reset..." | tee -a "$debug"
             [[ -f "$API_CACHE/simulation.conf" && -d configs ]] && \
-                cp "$API_CACHE/simulation.conf" configs/simulation.conf 2>/dev/null || true
+                { cp "$API_CACHE/simulation.conf" configs/simulation.conf 2>/dev/null || api_reseed_ok=false; }
             if [[ -d linux ]]; then
-                cp "$API_CACHE"/*.sh  linux/ 2>/dev/null || true
-                cp "$API_CACHE"/*.txt linux/ 2>/dev/null || true
-                cp "$API_CACHE"/*.py  linux/ 2>/dev/null || true
-                [[ -f "$API_CACHE/VERSION" ]] && cp "$API_CACHE/VERSION" linux/VERSION 2>/dev/null || true
+                shopt -s nullglob
+                for _reseed in "$API_CACHE"/*.sh "$API_CACHE"/*.txt "$API_CACHE"/*.py; do
+                    [[ -f "$_reseed" ]] && { cp "$_reseed" linux/ 2>/dev/null || api_reseed_ok=false; }
+                done
+                unset _reseed
+                [[ -f "$API_CACHE/VERSION" ]] && \
+                    { cp "$API_CACHE/VERSION" linux/VERSION 2>/dev/null || api_reseed_ok=false; }
             fi
+        fi
+        if [[ "$api_reseed_ok" != true ]]; then
+            echo "ERROR: API-cache re-seed FAILED (update pending)" | tee -a "$debug" "$log"
+            touch "$_UPD_DIR/update.pending" 2>/dev/null || true
+            source_found=true
+            remote_ver=
         fi
 
         # Version check before copying — skip if already at this version
@@ -927,8 +937,8 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                 cd ..
                 # T3 IoT-fleet data from the sibling t3 tree (single source of
                 # truth) — deployed alongside iot_sim.sh for the iot mode.
-                [[ -f "t3/catalog.py" ]]       && cp --remove-destination t3/catalog.py       /usr/local/scripts/
-                [[ -f "t3/iot_catalog.json" ]] && cp --remove-destination t3/iot_catalog.json /usr/local/scripts/
+                [[ -f "t3/catalog.py" ]]       && { cp --remove-destination t3/catalog.py       /usr/local/scripts/ || _gh_ok=false; }
+                [[ -f "t3/iot_catalog.json" ]] && { cp --remove-destination t3/iot_catalog.json /usr/local/scripts/ || _gh_ok=false; }
             else
                 echo "WARNING: linux directory not found" | tee -a "$debug"
                 _gh_ok=false
