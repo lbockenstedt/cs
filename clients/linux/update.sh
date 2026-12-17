@@ -385,18 +385,39 @@ copy_local_files() {
             _copy_ok=false
         fi
     done
-    # T3 IoT-fleet data: catalog.py + iot_catalog.json are canonical in the
-    # sibling clients/t3 tree (single source of truth for the IoT device fleet);
-    # iot_sim.sh (a linux .sh, synced above) reads them from /usr/local/scripts.
-    # Guarded by -f so an API-cache src_dir without the t3 sibling just skips them.
+    # Required: cs_supervise.py must be present in src_dir for IoT Linux.
+    if [[ ! -f "$src_dir/cs_supervise.py" ]]; then
+        echo "ERROR: cs_supervise.py missing from src_dir — aborting VERSION commit" | tee -a "$debug" "$log"
+        _copy_ok=false
+    fi
+    # T3 IoT-fleet data: catalog.py + iot_catalog.json are required for IoT.
+    # Sibling clients/t3 tree is the single source of truth for the IoT device
+    # fleet; iot_sim.sh (a linux .sh, synced above) reads them from
+    # /usr/local/scripts.  If the T3 sibling is missing or cp fails, gate.
     for _iot in "$src_dir/../t3/catalog.py" "$src_dir/../t3/iot_catalog.json"; do
-        [[ -f "$_iot" ]] && { cp --remove-destination "$_iot" /usr/local/scripts/ || _copy_ok=false; }
+        if [[ -f "$_iot" ]]; then
+            cp --remove-destination "$_iot" /usr/local/scripts/ || {
+                echo "ERROR: failed to copy $(basename "$_iot") — aborting VERSION commit" | tee -a "$debug" "$log"
+                _copy_ok=false
+            }
+        else
+            echo "ERROR: required T3 file $(basename "$_iot") missing from $src_dir/../t3/ — aborting VERSION commit" | tee -a "$debug" "$log"
+            _copy_ok=false
+        fi
     done
     # .json data files that arrive by NAME in src_dir (the API/content-hash tier
     # downloads iot_catalog.json into tmp_web via /api/scripts/list). The local-
     # install/GitHub tiers get it from the t3 sibling above instead.
+    # Track per-file cp failures so a missing JSON does not silently succeed.
     local json_files=( "$src_dir"/*.json )
-    (( ${#json_files[@]} )) && cp --remove-destination "${json_files[@]}" /usr/local/scripts/
+    if (( ${#json_files[@]} )); then
+        for _j in "${json_files[@]}"; do
+            cp --remove-destination "$_j" /usr/local/scripts/ || {
+                echo "ERROR: failed to copy $(basename "$_j") — aborting VERSION commit" | tee -a "$debug" "$log"
+                _copy_ok=false
+            }
+        done
+    fi
     # Never copy kill_switch.txt — gkill_switch is always fetched live at runtime
     local filtered_txt=()
     for _t in "${txt_files[@]}"; do
@@ -847,6 +868,26 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
         api_reseed_ok=true
         if [[ -d "$API_CACHE" ]]; then
             echo "Re-seeding repo from API cache after reset..." | tee -a "$debug"
+            # Required: cs_supervise.py must be present in API_CACHE.
+            if [[ ! -f "$API_CACHE/cs_supervise.py" ]]; then
+                echo "ERROR: API_CACHE/cs_supervise.py missing — re-seed fails" | tee -a "$debug" "$log"
+                api_reseed_ok=false
+            fi
+            # T3 payload: check API_CACHE/t3/ or API_CACHE root for catalog files.
+            _t3_ok=false
+            if [[ -f "$API_CACHE/t3/catalog.py" && -f "$API_CACHE/t3/iot_catalog.json" ]]; then
+                cp --remove-destination "$API_CACHE/t3/catalog.py" linux/catalog.py 2>/dev/null || api_reseed_ok=false
+                cp --remove-destination "$API_CACHE/t3/iot_catalog.json" linux/iot_catalog.json 2>/dev/null || api_reseed_ok=false
+                _t3_ok=true
+            elif [[ -f "$API_CACHE/catalog.py" && -f "$API_CACHE/iot_catalog.json" ]]; then
+                cp --remove-destination "$API_CACHE/catalog.py" linux/catalog.py 2>/dev/null || api_reseed_ok=false
+                cp --remove-destination "$API_CACHE/iot_catalog.json" linux/iot_catalog.json 2>/dev/null || api_reseed_ok=false
+                _t3_ok=true
+            fi
+            if [[ "$_t3_ok" != true ]]; then
+                echo "ERROR: T3 payload missing from API_CACHE — re-seed fails" | tee -a "$debug" "$log"
+                api_reseed_ok=false
+            fi
             [[ -f "$API_CACHE/simulation.conf" && -d configs ]] && \
                 { cp "$API_CACHE/simulation.conf" configs/simulation.conf 2>/dev/null || api_reseed_ok=false; }
             if [[ -d linux ]]; then
@@ -935,10 +976,30 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                     cp --remove-destination "$_f" /usr/local/scripts/ || _gh_ok=false
                 done
                 cd ..
-                # T3 IoT-fleet data from the sibling t3 tree (single source of
-                # truth) — deployed alongside iot_sim.sh for the iot mode.
-                [[ -f "t3/catalog.py" ]]       && { cp --remove-destination t3/catalog.py       /usr/local/scripts/ || _gh_ok=false; }
-                [[ -f "t3/iot_catalog.json" ]] && { cp --remove-destination t3/iot_catalog.json /usr/local/scripts/ || _gh_ok=false; }
+                # Required: cs_supervise.py and rogue_dns_burst_v2.sh must be
+                # present in linux/ before deployment; missing files gate.
+                if [[ ! -f "linux/cs_supervise.py" ]]; then
+                    echo "ERROR: linux/cs_supervise.py missing — aborting GitHub sync" | tee -a "$debug" "$log"
+                    _gh_ok=false
+                fi
+                if [[ ! -f "linux/rogue_dns_burst_v2.sh" ]]; then
+                    echo "ERROR: linux/rogue_dns_burst_v2.sh missing — aborting GitHub sync" | tee -a "$debug" "$log"
+                    _gh_ok=false
+                fi
+                # T3 IoT-fleet data: catalog.py + iot_catalog.json are required.
+                # Sibling t3 tree is the single source of truth for the IoT
+                # device fleet; if missing or cp fails, gate.
+                for _gh_t3 in "t3/catalog.py" "t3/iot_catalog.json"; do
+                    if [[ -f "$_gh_t3" ]]; then
+                        cp --remove-destination "$_gh_t3" /usr/local/scripts/ || {
+                            echo "ERROR: failed to copy $_gh_t3 — aborting GitHub sync" | tee -a "$debug" "$log"
+                            _gh_ok=false
+                        }
+                    else
+                        echo "ERROR: required T3 file $_gh_t3 missing — aborting GitHub sync" | tee -a "$debug" "$log"
+                        _gh_ok=false
+                    fi
+                done
             else
                 echo "WARNING: linux directory not found" | tee -a "$debug"
                 _gh_ok=false

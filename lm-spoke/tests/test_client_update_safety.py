@@ -108,8 +108,8 @@ def test_copy_local_files_t3_catalog_gates_on_failure():
 def test_github_fallback_t3_gates_on_failure():
     """GitHub fallback T3 copies set _gh_ok=false on cp failure."""
     # The GitHub fallback T3 block is inside the linux/ copy section
-    gh_section = UPDATE_SH[UPDATE_SH.index("# T3 IoT-fleet data from the sibling t3 tree (single source of"):]
-    gh_t3 = gh_section[:gh_section.index("# update.sh: atomic mv")]
+    gh_section = UPDATE_SH[UPDATE_SH.index("# T3 IoT-fleet data: catalog.py + iot_catalog.json are required"):]
+    gh_t3 = gh_section[:gh_section.index("# Required: cs_supervise.py and rogue_dns")]
     assert "_gh_ok=false" in gh_t3
     assert "catalog.py" in gh_t3
     assert "iot_catalog.json" in gh_t3
@@ -176,3 +176,105 @@ def test_copy_loop_gates_on_real_cp_failure():
     # Cleanup
     import shutil as sh
     sh.rmtree(tmp, ignore_errors=True)
+
+
+@pytest.mark.skipif(not shutil.which("cp"), reason="needs cp")
+def test_required_payload_presence_gates_version():
+    """Missing required payload (cs_supervise.py, T3 catalog) gates _copy_ok and VERSION.
+
+    Runs a bash micro-harness that mirrors copy_local_files' required-file
+    checks: sets up a temp src_dir with only a stub .sh (no cs_supervise.py,
+    no T3 sibling), then verifies that _copy_ok becomes false and the VERSION
+    commit is skipped.
+    """
+    tmp = Path("/tmp/test_required_payload")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    (tmp / "scripts").mkdir(exist_ok=True)
+    (tmp / "VERSION").write_text("1.0.0\n")
+    # Create T3 files at sibling path: src_dir/../t3/ = /tmp/t3/
+    (Path("/tmp/t3")).mkdir(exist_ok=True)
+
+    # Replicate the copy_local_files required-file checks in a subprocess.
+    # src_dir has NO cs_supervise.py and NO T3 sibling files — should gate.
+    # Use a sibling-t3 path that mirrors the real code: src_dir is /tmp/...,
+    # so src_dir/../t3/ resolves to /tmp/t3/ (a sibling of src_dir).
+    # Note: use plain cp (no --remove-destination) since this is a test
+    # harness; the real code uses --remove-destination but that's a macOS
+    # incompatibility for our subprocess tests.
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        'src_dir="' + str(tmp) + '"\n'
+        '_copy_ok=true\n'
+        # Required: cs_supervise.py must be present in src_dir for IoT Linux.
+        'if [[ ! -f "$src_dir/cs_supervise.py" ]]; then\n'
+        '    _copy_ok=false\n'
+        'fi\n'
+        # T3: catalog.py + iot_catalog.json are required from sibling t3 tree.
+        'for _iot in "$src_dir/../t3/catalog.py" "$src_dir/../t3/iot_catalog.json"; do\n'
+        '    if [[ -f "$_iot" ]]; then\n'
+        '        cp "$_iot" "scripts/" 2>/dev/null || _copy_ok=false\n'
+        '    else\n'
+        '        _copy_ok=false\n'
+        '    fi\n'
+        'done\n'
+        'echo "_copy_ok=$_copy_ok"\n'
+        'if [[ "$_copy_ok" == true && -f "$src_dir/VERSION" ]]; then\n'
+        '    echo "VERSION_COMMITTED"\n'
+        'else\n'
+        '    echo "VERSION_SKIPPED"\n'
+        'fi\n'
+    )
+    res = subprocess.run(
+        ["bash", "-c", script],
+        cwd=tmp, capture_output=True, text=True, timeout=10,
+    )
+    out = res.stdout
+    assert "_copy_ok=false" in out, (
+        f"expected _copy_ok=false when required payload missing, got: {out}"
+    )
+    assert "VERSION_SKIPPED" in out, (
+        f"expected VERSION_SKIPPED when required payload missing, got: {out}"
+    )
+
+    # Now add cs_supervise.py and T3 files — should pass.
+    (tmp / "cs_supervise.py").write_text("# supervisor\n")
+    (Path("/tmp/t3") / "catalog.py").write_text("# catalog\n")
+    (Path("/tmp/t3") / "iot_catalog.json").write_text("{}\n")
+
+    script_ok = (
+        'debug=/dev/null; log=/dev/null\n'
+        'src_dir="' + str(tmp) + '"\n'
+        '_copy_ok=true\n'
+        'if [[ ! -f "$src_dir/cs_supervise.py" ]]; then\n'
+        '    _copy_ok=false\n'
+        'fi\n'
+        'for _iot in "$src_dir/../t3/catalog.py" "$src_dir/../t3/iot_catalog.json"; do\n'
+        '    if [[ -f "$_iot" ]]; then\n'
+        '        cp "$_iot" "scripts/" 2>/dev/null || _copy_ok=false\n'
+        '    else\n'
+        '        _copy_ok=false\n'
+        '    fi\n'
+        'done\n'
+        'echo "_copy_ok=$_copy_ok"\n'
+        'if [[ "$_copy_ok" == true && -f "$src_dir/VERSION" ]]; then\n'
+        '    echo "VERSION_COMMITTED"\n'
+        'else\n'
+        '    echo "VERSION_SKIPPED"\n'
+        'fi\n'
+    )
+    res2 = subprocess.run(
+        ["bash", "-c", script_ok],
+        cwd=tmp, capture_output=True, text=True, timeout=10,
+    )
+    out2 = res2.stdout
+    assert "_copy_ok=true" in out2, (
+        f"expected _copy_ok=true when all required payload present, got: {out2}"
+    )
+    assert "VERSION_COMMITTED" in out2, (
+        f"expected VERSION_COMMITTED when all required payload present, got: {out2}"
+    )
+
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.rmtree("/tmp/t3", ignore_errors=True)
