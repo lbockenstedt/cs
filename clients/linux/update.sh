@@ -1008,9 +1008,9 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                     _gh_ok=false
                 fi
                 # T3 IoT-fleet data: catalog.py + iot_catalog.json are required.
-                # Accept both layouts: t3/ (sibling of linux/) and linux/t3/ (inside linux/).
+                # Accept all three layouts: t3/ (sibling), linux/t3/ (nested), linux/ (root).
                 _gh_t3_found=false
-                for _gh_t3_layout in "t3" "linux/t3"; do
+                for _gh_t3_layout in "t3" "linux/t3" "linux"; do
                     if [[ -f "$_gh_t3_layout/catalog.py" && -f "$_gh_t3_layout/iot_catalog.json" ]]; then
                         _gh_t3_found=true
                         for _gh_t3 in "$_gh_t3_layout/catalog.py" "$_gh_t3_layout/iot_catalog.json"; do

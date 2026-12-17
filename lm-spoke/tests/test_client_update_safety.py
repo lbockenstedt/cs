@@ -110,7 +110,7 @@ def test_copy_local_files_t3_catalog_gates_on_failure():
 def test_github_fallback_t3_gates_on_failure():
     """GitHub fallback T3 copies set _gh_ok=false on cp failure."""
     # The GitHub fallback T3 block is inside the linux/ copy section.
-    # Find the GitHub-specific T3 comment (contains "Accept both layouts")
+    # Find the GitHub-specific T3 comment (contains "Accept all three layouts")
     # and slice to the end of the GitHub fallback T3 section.
     gh_start = UPDATE_SH.index("# T3 IoT-fleet data: catalog.py + iot_catalog.json are required.\n")
     gh_end = UPDATE_SH.index("else", gh_start)  # 'else' after the T3 block ends the GitHub copy
@@ -118,8 +118,19 @@ def test_github_fallback_t3_gates_on_failure():
     assert "_gh_ok=false" in gh_t3
     assert "catalog.py" in gh_t3
     assert "iot_catalog.json" in gh_t3
-    # Accept both layout comments (t3/ and linux/t3/).
-    assert "linux/t3" in gh_t3 or "t3/" in gh_t3
+    # Accept all three layout names: t3, linux/t3, linux.
+    assert '"t3"' in gh_t3
+    assert '"linux/t3"' in gh_t3
+    assert '"linux"' in gh_t3
+
+
+def test_git_github_t3_layout_lookup_accepts_root_layout():
+    """The for-loop source asserts all three layout names and both paths."""
+    # Source assertion: the loop must enumerate t3, linux/t3, and linux.
+    assert 'for _gh_t3_layout in "t3" "linux/t3" "linux"' in UPDATE_SH
+    # Both catalog.py and iot_catalog.json are referenced in the copy loop.
+    assert "_gh_t3_layout/catalog.py" in UPDATE_SH
+    assert "_gh_t3_layout/iot_catalog.json" in UPDATE_SH
 
 
 def test_api_cache_reseed_tracks_per_file_failures():
