@@ -54,8 +54,8 @@ def _on_term(signum, frame):
 
 
 def _on_usr2(signum, frame):
-    global _forward
     """Set the KILL forward request for SIGUSR2."""
+    global _forward
     _forward = signal.SIGKILL
 
 
@@ -88,10 +88,12 @@ def _subreaper():
 
 
 def _children():
-    """Return live child/session identities that may still need a signal."""
-    """Processes to signal: direct children and members of this session (Linux /proc; on
-    other platforms ps, by process group). Each is keyed (pid, start time) so a recycled
-    pid is a new key. Best effort; the reaping loop, not this list, decides "done"."""
+    """Return live direct/session identities as (pid, start) pairs.
+
+    Processes are read from Linux /proc or a macOS ps fallback. Each identity
+    includes the start time so a recycled pid is never signalled as the old child.
+    The reaping loop, not this best-effort list, decides whether "done" is safe.
+    """
     me = os.getpid()
     found = set()
     if sys.platform.startswith("linux"):
