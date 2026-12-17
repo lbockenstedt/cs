@@ -47,6 +47,7 @@ _signalled = {}       # (pid, start) -> last signal forwarded to it
 
 
 def _on_term(signum, frame):
+    """Set the TERM forward request unless KILL is already active."""
     global _forward
     if _forward != signal.SIGKILL:
         _forward = signal.SIGTERM
@@ -54,10 +55,12 @@ def _on_term(signum, frame):
 
 def _on_usr2(signum, frame):
     global _forward
+    """Set the KILL forward request for SIGUSR2."""
     _forward = signal.SIGKILL
 
 
 def _append(fd, line):
+    """Append one newline, fsync it, and fail on a short write."""
     data = (line + "\n").encode()
     if os.write(fd, data) != len(data):
         raise OSError("short write to marker")
@@ -85,6 +88,7 @@ def _subreaper():
 
 
 def _children():
+    """Return live child/session identities that may still need a signal."""
     """Processes to signal: direct children and members of this session (Linux /proc; on
     other platforms ps, by process group). Each is keyed (pid, start time) so a recycled
     pid is a new key. Best effort; the reaping loop, not this list, decides "done"."""
@@ -121,6 +125,7 @@ def _children():
 
 
 def _forward_signal(never_signal):
+    """Forward the pending signal once to each live direct/session member."""
     if not _forward or never_signal:
         return
     for key in _children():
@@ -136,6 +141,7 @@ def _forward_signal(never_signal):
 
 
 def _status(status):
+    """Convert a waitpid status to a shell-compatible exit code."""
     if os.WIFEXITED(status):
         return os.WEXITSTATUS(status)
     if os.WIFSIGNALED(status):
@@ -144,6 +150,7 @@ def _status(status):
 
 
 def main(argv):
+    """Install the subreaper, run the command, drain descendants, and record done."""
     try:
         sep = argv.index("--")
     except ValueError:

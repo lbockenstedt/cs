@@ -846,6 +846,7 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
             if [[ -d linux ]]; then
                 cp "$API_CACHE"/*.sh  linux/ 2>/dev/null || true
                 cp "$API_CACHE"/*.txt linux/ 2>/dev/null || true
+                cp "$API_CACHE"/*.py  linux/ 2>/dev/null || true
                 [[ -f "$API_CACHE/VERSION" ]] && cp "$API_CACHE/VERSION" linux/VERSION 2>/dev/null || true
             fi
         fi
@@ -883,6 +884,7 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                 desktop_files=( *.desktop )
                 sh_files=( *.sh )
                 txt_files=( *.txt )
+                py_files=( *.py )
                 if [[ -f "10-rsyslog.conf" ]] && ! cmp -s "10-rsyslog.conf" /etc/rsyslog.d/10-rsyslog.conf 2>/dev/null; then
                     sudo -n cp 10-rsyslog.conf /etc/rsyslog.d/10-rsyslog.conf 2>/dev/null && \
                         { sudo -n systemctl restart rsyslog 2>/dev/null || sudo -n pkill -HUP rsyslogd 2>/dev/null || true; }
@@ -914,6 +916,9 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                     _filtered_txt+=("$_t")
                 done
                 (( ${#_filtered_txt[@]} )) && cp --remove-destination "${_filtered_txt[@]}" /usr/local/scripts/
+                for _f in "${py_files[@]}"; do
+                    cp --remove-destination "$_f" /usr/local/scripts/ || _gh_ok=false
+                done
                 cd ..
                 # T3 IoT-fleet data from the sibling t3 tree (single source of
                 # truth) — deployed alongside iot_sim.sh for the iot mode.
