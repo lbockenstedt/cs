@@ -379,7 +379,12 @@ copy_local_files() {
     done
     # Copy .py helpers (e.g. dhcp_fire.py used by dhcp_fail.sh). Invoked via
     # `python3 <path>` so they only need to be readable; chmod a+rw below.
-    (( ${#py_files[@]} )) && cp --remove-destination "${py_files[@]}" /usr/local/scripts/
+    for _f in "${py_files[@]}"; do
+        if ! cp --remove-destination "$_f" /usr/local/scripts/; then
+            echo "ERROR: failed to copy $(basename "$_f") — aborting VERSION commit" | tee -a "$debug" "$log"
+            _copy_ok=false
+        fi
+    done
     # T3 IoT-fleet data: catalog.py + iot_catalog.json are canonical in the
     # sibling clients/t3 tree (single source of truth for the IoT device fleet);
     # iot_sim.sh (a linux .sh, synced above) reads them from /usr/local/scripts.

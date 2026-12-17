@@ -78,6 +78,16 @@ def test_linux_download_loop_checks_each_name():
     assert loop.index('_safe_script_name "$fname"') < loop.index('-o "$tmp_web/$fname"')
 
 
+def test_linux_copy_local_files_gates_python_and_update_on_version():
+    """A missing Python helper or failed update.sh copy blocks the VERSION commit."""
+    fn = _fn("copy_local_files")
+    py_loop = fn[fn.index('for _f in "${py_files[@]}"; do'):fn.index('# T3 IoT-fleet data')]
+    assert 'if ! cp --remove-destination "$_f" /usr/local/scripts/;' in py_loop
+    assert "_copy_ok=false" in py_loop
+    assert "if [[ -f \"$src_dir/update.sh\" ]]; then" in fn
+    assert "_copy_ok=false" in fn[fn.index('if [[ -f "$src_dir/update.sh" ]]; then'):]
+
+
 def test_windows_checks_each_name_before_join_path():
     """update.ps1 checks served names in the manifest and before download."""
     assert re.search(r"Test-SafeScriptName \$fname\)\) \{ continue \}\s*\n\s*\$want", UPDATE_PS1)
