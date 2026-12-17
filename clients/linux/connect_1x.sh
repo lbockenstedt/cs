@@ -26,6 +26,7 @@ version=0.01
 # $2 = "reset" to force a radio cycle. Tracks the reconnect ramp (track=1).
 connect_1x() {
   _wifi_allowed || return 1
+  _net_may_act "802.1X connect" || return 1
   _connect_1x_normal "$1" "$2"
 }
 
@@ -34,6 +35,7 @@ connect_1x() {
 # its expected auth failures must not pollute the genuine-reconnect counter/ramp.
 connect_1x_fail() {
   _wifi_allowed || return 1
+  _net_may_act "802.1X fail attempt" || return 1
   _connect_1x_fast "${1:-5}"
 }
 
@@ -47,6 +49,7 @@ connect_1x_fail() {
 _connect_1x_build_profile() {
   local target_ssid="$1"
   local eap="${dot1x_eap:-peap}"
+  _net_may_act "802.1X profile rebuild" || return 1
 
   nmcli -t -f NAME connection show | grep -Fxq "$target_ssid" && nmcli connection delete "$target_ssid"
 
@@ -97,6 +100,7 @@ _connect_1x_normal() {
       echo "  [radio] cycle deferred — adapter mid-connect/associated, letting it finish" | tee -a ${LOG_FILE}
     else
       echo "  [radio] cycling radio (reset=${reset:-no}, reconnect-fails=${_reconnect_fails:-0})" | tee -a ${LOG_FILE}
+      _net_may_act "radio cycle" || return 1
       nmcli radio wifi off
       nmcli radio wifi on
       _wait_radio_ready 15
@@ -115,8 +119,13 @@ _connect_1x_normal() {
   # Same background-nmcli + wait-on-PID trick as connect_wifi: `nmcli connection
   # up` returns the instant it reaches ACTIVATED (success) or RADIUS rejects the
   # creds (deauth — failure). $wait_time is only the silent-AP backstop.
+  _net_may_act "nmcli activation" || return 1
   nmcli -w "$wait_time" connection up "$target_ssid" >/dev/null 2>&1 &
-  if _connect_outcome "$wait_time" $!; then
+  _connect_outcome "$wait_time" $!
+  local outcome=$?
+  # A reload left nmcli running: not a failed connect, do not count or retry it.
+  _net_deferred_rc "$outcome" && return "$outcome"
+  if (( outcome == 0 )); then
     _reconnect_fails=0
     echo "  [connect] SUCCESS — scan-wait ramp reset to 20s" | tee -a ${LOG_FILE}
     return 0
@@ -144,6 +153,10 @@ _connect_1x_fast() {
 
   # Event-driven: return the instant RADIUS rejects the creds (deauth) instead of
   # blocking for the whole cap. $cap is only a silent-AP backstop.
+  _net_may_act "nmcli activation" || return 1
   nmcli -w "$cap" connection up "$target_ssid" >/dev/null 2>&1 &
-  _connect_outcome "$cap" $! || true
+  _connect_outcome "$cap" $!
+  local outcome=$?
+  _net_deferred_rc "$outcome" && return "$outcome"
+  return 0
 }

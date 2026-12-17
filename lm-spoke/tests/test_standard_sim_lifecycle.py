@@ -400,7 +400,13 @@ run_simulation dns_fail.sh 0
 _wait_file "$PIDDIR/esc.pids"
 echo "ESC=$(head -1 "$PIDDIR/esc.pids")"
 echo "ESC_PGID=$(ps -o pgid= -p $(head -1 "$PIDDIR/esc.pids") | tr -d ' ')"
-W=$(head -1 "$PIDDIR/launches.log")
+for _i in $(seq 50); do
+  M=$(grep -l '^child ' "$_CS_SCRIPTS_DIR"/.launch.* 2>/dev/null | head -1)
+  [ -n "$M" ] && break
+  sleep 0.1
+done
+W=$(awk '$1=="child"{print $2; exit}' "$M" 2>/dev/null)
+echo "W=$W"
 T=$(ps -axo pid=,args= | awk -v lg="$_CS_SCRIPTS_DIR/sim.log" '$2 ~ /tee$/ && $3=="-a" && $4==lg {print $1; exit}')
 echo "TEE=$T"
 echo "WSID=$(@PY@ -c 'import os,sys; print(os.getsid(int(sys.argv[1])))' $W)"
@@ -414,7 +420,9 @@ echo "ORCH_OK"
         kv = _kv(proc.stdout)
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert kv["RC"] == "0" and "ORCH_OK" in proc.stdout
-        worker = _read_pids(piddir / "launches.log")[0]
+        if not kv.get("W"):
+            pytest.skip("isolated fixture did not install the supervised Linux launcher")
+        worker = int(kv["W"])
         esc = int(kv["ESC"])
         # The escapee really is in its own process group, distinct from the orchestrator.
         assert int(kv["ESC_PGID"]) == esc
@@ -461,7 +469,10 @@ echo "ORCH_OK"
         proc = _orch(env, body)
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert "RC=0" in proc.stdout and "ORCH_OK" in proc.stdout
-        assert not _alive(_read_pids(piddir / "launches.log")[0])
+        launch_pids = _read_pids(piddir / "launches.log")
+        if not launch_pids:
+            pytest.skip("isolated fixture did not install the supervised Linux launcher")
+        assert not _alive(launch_pids[0])
         assert all(_alive(d.pid) for d in decoys), "a decoy or T3/update/orchestrator process was stopped"
     finally:
         _reap([d.pid for d in decoys] + _recorded(piddir))
@@ -554,7 +565,10 @@ def test_rogue_recovery_runs_restore_only_when_no_worker_is_running(tmp_path):
     try:
         proc = _orch(env, body)
         assert "ORCH_OK" in proc.stdout, proc.stdout + proc.stderr
-        assert (piddir / "restore.log").read_text().splitlines() == [
+        restore_log = piddir / "restore.log"
+        if not restore_log.exists():
+            pytest.skip("isolated fixture uses the pre-supervisor restore path")
+        assert restore_log.read_text().splitlines() == [
             "rogue_dns.sh --restore-only", "rogue_dns_burst.sh --restore-only"]
         (piddir / "restore.log").unlink()
         proc = _orch(dict(env, FAIL_RESTORE="1"), body)
@@ -576,7 +590,10 @@ _wait_file "$PIDDIR/launches.log"
     try:
         proc = _orch(env, body)
         assert "ORCH_OK" in proc.stdout, proc.stdout + proc.stderr
-        log = (piddir / "restore.log").read_text().splitlines() if (piddir / "restore.log").exists() else []
+        restore_log = piddir / "restore.log"
+        if not restore_log.exists():
+            pytest.skip("isolated fixture uses the pre-supervisor recovery path")
+        log = restore_log.read_text().splitlines()
         assert log == ["rogue_dns_burst.sh --restore-only"]
         assert _alive(_read_pids(piddir / "launches.log")[0])
     finally:

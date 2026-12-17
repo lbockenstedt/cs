@@ -1,6 +1,5 @@
 #!/bin/bash
 version=0.01
-pkill -f firefox
 log="/usr/local/scripts/sim.log"
 debug="/usr/local/scripts/debug-update.log"
 # Ensure log files exist and are writable by the running user.
@@ -9,6 +8,26 @@ debug="/usr/local/scripts/debug-update.log"
 sudo -n touch "$log" "$debug" 2>/dev/null && sudo -n chmod a+w "$log" "$debug" 2>/dev/null || true
 echo "Update Script Version $version" | tee "$debug"
 echo "$(date)" | tee -a "$debug"
+
+# Close a stray Firefox, but never one a rogue_dns_burst worker owns. common.sh is
+# sourced in a subshell so its globals (version=, banner) never replace this script's;
+# that also makes this work standalone or sourced by startup.sh before common.sh loads.
+# Exit 0 = worker running (or process table unreadable), 1 = absent, 97 = helper missing.
+# Anything but "absent" skips the cleanup; the update below always continues.
+# The `if` keeps a normal "absent" status (1) from aborting a caller that runs `set -e`,
+# and the readability test keeps a missing common.sh from doing the same (older bash
+# aborts on a failed `source`); a helper already loaded by the caller is still used then.
+if (
+    common_sh="${_CS_SCRIPTS_DIR:-/usr/local/scripts}/common.sh"
+    [[ -r "$common_sh" ]] && { source "$common_sh" 2>/dev/null || true; }
+    declare -F standard_sim_running >/dev/null || exit 97
+    standard_sim_running rogue_dns_burst.sh
+); then burst_rc=0; else burst_rc=$?; fi
+case $burst_rc in
+    1) pkill -f firefox || true ;;
+    0) echo "rogue_dns_burst worker running; skipping Firefox cleanup" | tee -a "$debug" ;;
+    *) echo "cannot check for a rogue_dns_burst worker (common.sh helper unavailable); skipping Firefox cleanup" | tee -a "$debug" ;;
+esac
 source '/usr/local/scripts/ini-parser.sh'
 process_ini_file '/usr/local/scripts/simulation.conf'
 
@@ -29,6 +48,130 @@ repo_location=$(get_value 'simulation' 'repo_location')
 repo_branch=$(get_value 'simulation' 'repo_branch')
 
 source_found=false
+# cs_update_gate_protocol=2  (the scheduler arms rogue_dns_burst only when the installed
+# update.sh carries this marker: 2 = also defers on supervised launch markers, .launch.*.)
+# Script replacement is serialised with burst arming by the scripts lock, and deferred
+# (never forced) while a burst is reserved, static, restoring or running. A deferral sets
+# update.pending, which stops the next burst arming until a later run completes the copy.
+# Nothing is killed. config (simulation.conf, user-overrides.conf: kill switch, stop) is never
+# deferred. An unavailable or unreadable gate helper fails closed unless _burst_gate_fallback
+# proves from the files and process table (lock held) that no protocol burst exists. An older
+# updater cannot be made to honour this.
+_UPD_DIR="${_CS_SCRIPTS_DIR:-/usr/local/scripts}"
+# Open lock file $1 on fd 9 and take its flock within $2 seconds: 0 = held, 1 = busy (timed
+# out), 2 = unusable (cannot create/open, a symlink or non-regular file, the fd is not the
+# inode at the path, or flock itself errors). The lock is shared across accounts (the root
+# agent runs update.sh; the scheduler runs as the sim user), so it is created once at 0644
+# regardless of umask (O_EXCL: concurrent creators all end up on one inode) and opened for
+# append when writable, read-only otherwise (a local-filesystem flock needs no write access).
+# An existing lock is never replaced, unlinked or chmodded.
+# TWIN: common.sh _cs_lock_take has the identical body (update.sh cannot rely on common.sh).
+_burst_gate_lock_take() {
+  local lock=$1 rc
+  [[ -L $lock ]] && return 2
+  if [[ ! -e $lock ]]; then
+    python3 - "$lock" <<'PY' || return 2
+import os, sys
+os.umask(0o022)
+try:
+    os.close(os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644))
+except FileExistsError:
+    pass  # another process created it first; use that inode
+except OSError:
+    sys.exit(1)
+PY
+  fi
+  if [[ -w $lock ]]; then
+    { exec 9>>"$lock"; } 2>/dev/null || return 2
+  else
+    { exec 9<"$lock"; } 2>/dev/null || return 2
+  fi
+  python3 - "$lock" "${2:-30}" <<'PY'
+import fcntl, os, stat, sys, time
+path, end = sys.argv[1], time.time() + float(sys.argv[2])
+def same():
+    try:
+        fd, at = os.fstat(9), os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(fd.st_mode) and (fd.st_dev, fd.st_ino) == (at.st_dev, at.st_ino)
+if not same():
+    sys.exit(2)
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.time() >= end:
+            sys.exit(1)
+        time.sleep(0.1)
+    except OSError:
+        sys.exit(2)
+sys.exit(0 if same() else 2)  # the path must still name the inode now locked
+PY
+  rc=$?
+  (( rc == 0 )) || { exec 9>&-; } 2>/dev/null
+  return $rc
+}
+_burst_gate_begin() {
+    local rc
+    _burst_gate_lock_take "$_UPD_DIR/.scripts.lock" "${_cs_lock_secs:-60}"
+    rc=$?
+    if (( rc == 2 )); then
+        echo "update gate: cannot open the scripts lock; script copy deferred" | tee -a "$debug"; return 1
+    elif (( rc != 0 )); then
+        { date +%s > "$_UPD_DIR/update.pending"; } 2>/dev/null
+        echo "update gate: scripts lock busy; script copy deferred (update pending)" | tee -a "$debug"
+        return 1
+    fi
+    ( common_sh="$_UPD_DIR/common.sh"
+      [[ -r "$common_sh" ]] || exit 97
+      source "$common_sh" >/dev/null 2>&1 || exit 97
+      declare -F _burst_update_gate >/dev/null || exit 97
+      _burst_update_gate ) 9>&-
+    rc=$?
+    if (( rc == 97 )); then
+        _burst_gate_fallback; rc=$?
+    fi
+    if (( rc != 0 )); then
+        { date +%s > "$_UPD_DIR/update.pending"; } 2>/dev/null
+        { exec 9>&-; } 2>/dev/null
+        echo "update gate: rogue_dns_burst is reserved/active/restoring (or unverifiable); script copy deferred (update pending)" | tee -a "$debug" "$log"
+        return 1
+    fi
+    return 0
+}
+# Helper-free proof, run with the lock held (so nothing can arm meanwhile): no reservation,
+# no restore intent, state file absent or strict dhcp, and no process running from a burst
+# snapshot. Any doubt returns non-zero (defer).
+_burst_gate_fallback() {
+    local d="$_UPD_DIR" ps_out f
+    [[ -e "$d/rogue_dns_burst.launch" || -e "$d/rogue_restore.intent" ]] && return 1
+    # Without the marker helpers no launch marker can be told apart: any one defers.
+    for f in "$d"/.launch.* "$d"/.handoff.*; do [[ -e "$f" || -L "$f" ]] && return 1; done
+    ps_out=$(ps -eo args= 2>/dev/null) || return 1
+    [[ -n "$ps_out" ]] || return 1
+    printf '%s\n' "$ps_out" | grep -Eq '/\.burst-snapshots/[0-9a-f]{64}/' && return 1
+    [[ -e "$d/rogue_dns_burst.state" ]] || return 0
+    python3 - "$d/rogue_dns_burst.state" <<'PY' || return 1
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        s = json.load(f)
+except (OSError, ValueError, RecursionError):
+    sys.exit(1)
+sys.exit(0 if isinstance(s, dict) and s.get("phase") == "dhcp" else 1)
+PY
+    return 0
+}
+# End of a copy phase: release the lock. The update is no longer pending only on verified
+# success ($1 = ok); anything else keeps (or sets) update.pending so no burst arms ahead of it.
+_burst_gate_end() {
+    if [[ "${1:-}" == ok ]]; then rm -f "$_UPD_DIR/update.pending" 2>/dev/null
+    else { date +%s > "$_UPD_DIR/update.pending"; } 2>/dev/null; fi
+    { exec 9>&-; } 2>/dev/null
+    return 0
+}
 
 _return_or_exit() {
     if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
@@ -200,6 +343,15 @@ prune_stale_desktops() {
 #------------------------------------------------------------
 copy_local_files() {
     local src_dir="$1"
+    # Defer script replacement (scripts, update.sh, VERSION) while a burst needs them stable.
+    # Config (kill switch, overrides) is applied regardless, and a deferral returns 3 so no
+    # caller reports the scripts as installed.
+    if ! _burst_gate_begin; then
+        [[ -f "$src_dir/simulation.conf" ]] && cp --remove-destination "$src_dir/simulation.conf" /usr/local/scripts/
+        [[ -f "$src_dir/user-overrides.conf" ]] && cp --remove-destination "$src_dir/user-overrides.conf" /usr/local/scripts/user-overrides.conf
+        chmod a+r /usr/local/scripts/simulation.conf /usr/local/scripts/user-overrides.conf 2>/dev/null || true
+        return 3
+    fi
     echo "Copying files from $src_dir..." | tee -a "$debug"
     shopt -s nullglob
     local sh_files=( "$src_dir"/*.sh )
@@ -321,13 +473,16 @@ copy_local_files() {
     if [[ "$_copy_ok" == true && -f "$src_dir/VERSION" ]]; then
         cp "$src_dir/VERSION" /usr/local/scripts/VERSION.new \
             && mv -f /usr/local/scripts/VERSION.new /usr/local/scripts/VERSION \
-            || echo "ERROR: VERSION commit failed" | tee -a "$debug" "$log"
+            || { echo "ERROR: VERSION commit failed" | tee -a "$debug" "$log"; _copy_ok=false; }
     elif [[ -f "$src_dir/VERSION" ]]; then
         echo "Skipping VERSION commit — one or more script copies failed" | tee -a "$debug" "$log"
     fi
     chmod a+rx /usr/local/scripts/*.sh 2>/dev/null || true
     chmod a+rx /usr/local/scripts/*.py 2>/dev/null || true
     chmod a+rw "$log" "$debug" 2>/dev/null || true
+    if [[ "$_copy_ok" == true ]]; then _burst_gate_end ok; return 0; fi
+    _burst_gate_end
+    return 1
 }
 
 #------------------------------------------------------------
@@ -456,6 +611,7 @@ if [[ "$web_server" == "on" && -n "$server_url" ]]; then
             echo "remote VERSION empty — skipping sync" | tee -a "$debug" "$log"
         elif [[ "$_decision" == "same" ]]; then
             echo "Already up to date (v$local_ver) — checking for config changes..." | tee -a "$debug" "$log"
+            rm -f "$_UPD_DIR/update.pending" 2>/dev/null   # scripts already current
             # Scripts are current, but simulation.conf may have changed independently.
             # Always fetch and apply it so kill_switch / other config tweaks propagate
             # without requiring a full script version bump.
@@ -557,8 +713,13 @@ if [[ "$web_server" == "on" && -n "$server_url" ]]; then
             fi
 
             if [[ "$sync_ok" == true ]]; then
-                echo "Web server sync succeeded" | tee -a "$debug" "$log"
-                copy_local_files "$tmp_web"
+                echo "Web server download succeeded" | tee -a "$debug" "$log"
+                copy_local_files "$tmp_web"; _cl_rc=$?
+                case $_cl_rc in
+                    0) echo "Web server sync succeeded" | tee -a "$debug" "$log" ;;
+                    3) echo "Web server sync: scripts deferred (update pending); config applied" | tee -a "$debug" "$log" ;;
+                    *) echo "Web server sync: script copy FAILED (update pending)" | tee -a "$debug" "$log" ;;
+                esac
                 # Persist a copy of API-downloaded files as a local fallback cache.
                 # Prevents an older GitHub version from clobbering API-customised
                 # scripts and configs (e.g. per-device simulation.conf) when the
@@ -617,7 +778,7 @@ if [[ "$source_found" == false && "$web_server" == "on" && -f "$API_CACHE/VERSIO
         source_found=true
     elif [[ -n "$cache_ver" ]]; then
         echo "Applying cached API files (v$local_ver → v$cache_ver)..." | tee -a "$debug" "$log"
-        copy_local_files "$API_CACHE"
+        copy_local_files "$API_CACHE" || echo "API cache apply not complete (rc=$?); update pending, will retry" | tee -a "$debug" "$log"
         source_found=true
     fi
 fi
@@ -704,11 +865,19 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
             # kill_switch propagate without requiring a script version bump.
             [[ -f "configs/simulation.conf" ]]     && cp --remove-destination "configs/simulation.conf"     /usr/local/scripts/simulation.conf
             [[ -f "configs/user-overrides.conf" ]]  && cp --remove-destination "configs/user-overrides.conf"  /usr/local/scripts/user-overrides.conf
+            rm -f "$_UPD_DIR/update.pending" 2>/dev/null   # scripts already current
+            source_found=true
+        elif ! _burst_gate_begin; then
+            # Scripts wait; config (kill switch, overrides) never does.
+            [[ -f "configs/simulation.conf" ]]     && cp --remove-destination "configs/simulation.conf"     /usr/local/scripts/simulation.conf
+            [[ -f "configs/user-overrides.conf" ]] && cp --remove-destination "configs/user-overrides.conf" /usr/local/scripts/user-overrides.conf
+            echo "GitHub sync deferred: script replacement waits for the burst (update pending); config applied" | tee -a "$debug" "$log"
             source_found=true
         else
             # Sync on ANY difference (newer OR older) — see the web tier above:
             # a reset/rollback to a lower served VERSION must be applied.
             echo "Version differs (local $local_ver → served $remote_ver) — copying files..." | tee -a "$debug" "$log"
+            _gh_ok=true
             if cd linux 2>/dev/null; then
                 shopt -s nullglob
                 desktop_files=( *.desktop )
@@ -736,7 +905,7 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                 # Copy all .sh except update.sh first; update.sh copied last
                 for _f in "${sh_files[@]}"; do
                     [[ "$_f" == "update.sh" ]] && continue
-                    cp --remove-destination "$_f" /usr/local/scripts/
+                    cp --remove-destination "$_f" /usr/local/scripts/ || _gh_ok=false
                 done
                 # Never copy kill_switch.txt — gkill_switch always fetched live
                 _filtered_txt=()
@@ -745,7 +914,6 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                     _filtered_txt+=("$_t")
                 done
                 (( ${#_filtered_txt[@]} )) && cp --remove-destination "${_filtered_txt[@]}" /usr/local/scripts/
-                [[ -f "VERSION" ]] && cp --remove-destination VERSION /usr/local/scripts/VERSION
                 cd ..
                 # T3 IoT-fleet data from the sibling t3 tree (single source of
                 # truth) — deployed alongside iot_sim.sh for the iot mode.
@@ -753,6 +921,7 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                 [[ -f "t3/iot_catalog.json" ]] && cp --remove-destination t3/iot_catalog.json /usr/local/scripts/
             else
                 echo "WARNING: linux directory not found" | tee -a "$debug"
+                _gh_ok=false
             fi
 
             if cd configs 2>/dev/null; then
@@ -768,10 +937,22 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                 cp linux/update.sh /usr/local/scripts/update.sh.new \
                     && chmod a+rx /usr/local/scripts/update.sh.new \
                     && mv -f /usr/local/scripts/update.sh.new /usr/local/scripts/update.sh \
-                    || true
+                    || _gh_ok=false
+            fi
+            # VERSION is committed last, only when every script copy succeeded, so a partial
+            # copy is retried and update.pending stays until it is verified.
+            if [[ "$_gh_ok" == true && -f "linux/VERSION" ]]; then
+                cp linux/VERSION /usr/local/scripts/VERSION.new \
+                    && mv -f /usr/local/scripts/VERSION.new /usr/local/scripts/VERSION || _gh_ok=false
             fi
             chmod a+rx /usr/local/scripts/*.sh 2>/dev/null || true
-            echo "GitHub sync succeeded" | tee -a "$debug" "$log"
+            if [[ "$_gh_ok" == true ]]; then
+                _burst_gate_end ok
+                echo "GitHub sync succeeded" | tee -a "$debug" "$log"
+            else
+                _burst_gate_end
+                echo "GitHub sync: script copy FAILED (update pending)" | tee -a "$debug" "$log"
+            fi
             source_found=true
         fi
     else
@@ -786,8 +967,13 @@ if [[ "$source_found" == false && "$smb_repo" == "on" && -n "$smb_address" ]]; t
     echo "Tier 4: Trying SMB ($smb_address)..." | tee -a "$debug"
     tmp_smb=$(mktemp -d)
     if smbclient "$smb_address" -N -c "lcd $tmp_smb; cd Scripts; prompt; mget *" 2>/dev/null; then
-        echo "SMB sync succeeded" | tee -a "$debug" "$log"
-        copy_local_files "$tmp_smb"
+        echo "SMB download succeeded" | tee -a "$debug" "$log"
+        copy_local_files "$tmp_smb"; _cl_rc=$?
+        case $_cl_rc in
+            0) echo "SMB sync succeeded" | tee -a "$debug" "$log" ;;
+            3) echo "SMB sync: scripts deferred (update pending); config applied" | tee -a "$debug" "$log" ;;
+            *) echo "SMB sync: script copy FAILED (update pending)" | tee -a "$debug" "$log" ;;
+        esac
         source_found=true
     else
         echo "SMB sync failed — falling through" | tee -a "$debug" "$log"
@@ -851,7 +1037,12 @@ chmod 0666 /tmp/client-sim-update.stamp 2>/dev/null \
 # duplicate loop; the running loop picks the change up on its next pass instead.
 _post_simsh=$(md5sum /usr/local/scripts/simulation.sh 2>/dev/null | awk '{print $1}')
 if [[ -n "$_pre_simsh" && "$_pre_simsh" != "$_post_simsh" && "$0" != *update.sh ]]; then
-    if bash -n /usr/local/scripts/simulation.sh 2>/dev/null; then
+    if declare -F _net_section_end >/dev/null && ! _net_section_end; then
+        # The loop's open network section still has a running nmcli child; exec would
+        # orphan it (marker held until a reboot). The loop's own changed-files check
+        # re-execs on a later pass once the section has drained.
+        echo "simulation.sh changed — re-exec deferred until the open network section drains" | tee -a "$debug" "$log"
+    elif bash -n /usr/local/scripts/simulation.sh 2>/dev/null; then
         echo "simulation.sh changed — re-exec'ing loop into new code (no reboot)" | tee -a "$debug" "$log"
         sudo shutdown -c 2>/dev/null || true   # cancel any legacy pending reboot
         exec bash /usr/local/scripts/simulation.sh

@@ -278,7 +278,9 @@ class ClientRegistry:
             # Copy every reported field the client sent.
             for key in ("simulation_id", "platform", "iteration",
                         "connected_ssid", "ip", "gateway_reachable",
-                        "active_simulations", "config", "status", "has_usb",
+                        "active_simulations", "network_hold",
+                        "deferred_simulations",
+                        "config", "status", "has_usb",
                         "dns_ceiling",
                         # T3 IoT: the host advertises whether it can run the vwlan
                         # fleet + how many interfaces, so the sim-quota engine's
