@@ -522,7 +522,7 @@ def test_required_payload_present_gates_pending_removal():
 
 
 def test_required_payload_present_rejects_empty_and_unexecutable():
-    """_required_payload_present returns 1 for empty cs_supervise.py, empty worker, no-exec worker, missing T3, directory base, zero catalog.py, empty iot_catalog.json; returns 0 for valid pair with exec worker."""
+    """_required_payload_present returns 1 for empty cs_supervise.py, empty worker, missing T3, directory base, zero catalog.py, empty iot_catalog.json; returns 0 for valid pair with non-exec (0644) worker."""
     # --- helper returns 1: empty cs_supervise.py ---
     tmp = Path("/tmp/test_required_payload_present_reject_empty_supervise")
     if tmp.exists():
@@ -570,13 +570,13 @@ def test_required_payload_present_rejects_empty_and_unexecutable():
     )
     shutil.rmtree(tmp, ignore_errors=True)
 
-    # --- helper returns 1: no-exec worker ---
-    tmp = Path("/tmp/test_required_payload_present_reject_noexec")
+    # --- helper returns 0: non-exec (0644) worker is accepted ---
+    tmp = Path("/tmp/test_required_payload_present_accept_noexec_worker")
     if tmp.exists():
         shutil.rmtree(tmp)
     tmp.mkdir(exist_ok=True)
     (tmp / "cs_supervise.py").write_text("# supervisor\n")
-    os.chmod(tmp / "cs_supervise.py", 0o755)
+    os.chmod(tmp / "cs_supervise.py", 0o644)
     (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
     os.chmod(tmp / "rogue_dns_burst_v2.sh", 0o644)
     (tmp / "t3").mkdir(exist_ok=True)
@@ -589,32 +589,8 @@ def test_required_payload_present_rejects_empty_and_unexecutable():
         'echo "rc=$?"\n'
     )
     res = _run(script, tmp)
-    assert "rc=1" in res.stdout, (
-        f"expected rc=1 for no-exec rogue_dns_burst_v2.sh, got: {res.stdout}"
-    )
-    shutil.rmtree(tmp, ignore_errors=True)
-
-    # --- helper returns 1: no-exec cs_supervise.py ---
-    tmp = Path("/tmp/test_required_payload_present_reject_noexec_supervise")
-    if tmp.exists():
-        shutil.rmtree(tmp)
-    tmp.mkdir(exist_ok=True)
-    (tmp / "cs_supervise.py").write_text("# supervisor\n")
-    os.chmod(tmp / "cs_supervise.py", 0o644)
-    (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
-    os.chmod(tmp / "rogue_dns_burst_v2.sh", 0o755)
-    (tmp / "t3").mkdir(exist_ok=True)
-    (tmp / "t3" / "catalog.py").write_text("# catalog\n")
-    (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
-    script = (
-        'debug=/dev/null; log=/dev/null\n'
-        + src +
-        '_required_payload_present "' + str(tmp) + '"\n'
-        'echo "rc=$?"\n'
-    )
-    res = _run(script, tmp)
-    assert "rc=1" in res.stdout, (
-        f"expected rc=1 for no-exec cs_supervise.py, got: {res.stdout}"
+    assert "rc=0" in res.stdout, (
+        f"expected rc=0 for non-exec (0644) scripts, got: {res.stdout}"
     )
     shutil.rmtree(tmp, ignore_errors=True)
 

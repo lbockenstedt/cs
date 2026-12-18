@@ -263,8 +263,8 @@ _safe_script_name() {
 # Verify required payload files exist in a base directory.
 #
 # Checks:
-#   $base_dir/cs_supervise.py    — regular, non-empty, executable, readable
-#   $base_dir/rogue_dns_burst_v2.sh — regular, non-empty, executable, readable
+#   $base_dir/cs_supervise.py    — regular, non-empty, readable
+#   $base_dir/rogue_dns_burst_v2.sh — regular, non-empty, readable
 #   T3 pair at one of: $base_dir/t3/, $base_dir/, $base_dir/linux/
 #     (catalog.py + iot_catalog.json, both regular, readable, non-empty)
 #
@@ -277,10 +277,10 @@ _safe_script_name() {
 #------------------------------------------------------------
 _required_payload_present() {
     local base_dir="$1"
-    # Check cs_supervise.py: regular, non-empty, executable, readable
-    [[ -f "$base_dir/cs_supervise.py" && -s "$base_dir/cs_supervise.py" && -x "$base_dir/cs_supervise.py" && -r "$base_dir/cs_supervise.py" ]] || return 1
-    # Check rogue_dns_burst_v2.sh: regular, non-empty, executable, readable
-    [[ -f "$base_dir/rogue_dns_burst_v2.sh" && -s "$base_dir/rogue_dns_burst_v2.sh" && -x "$base_dir/rogue_dns_burst_v2.sh" && -r "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1
+    # Check cs_supervise.py: regular, non-empty, readable
+    [[ -f "$base_dir/cs_supervise.py" && -s "$base_dir/cs_supervise.py" && -r "$base_dir/cs_supervise.py" ]] || return 1
+    # Check rogue_dns_burst_v2.sh: regular, non-empty, readable
+    [[ -f "$base_dir/rogue_dns_burst_v2.sh" && -s "$base_dir/rogue_dns_burst_v2.sh" && -r "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1
     # Check T3 pair: catalog.py + iot_catalog.json in any of three layouts
     local _t3_layout
     for _t3_layout in "$base_dir/t3" "$base_dir" "$base_dir/linux"; do
