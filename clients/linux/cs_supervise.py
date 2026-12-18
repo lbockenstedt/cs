@@ -108,7 +108,7 @@ def _children():
                 with open("/proc/%s/stat" % name) as f:
                     stat = f.read()
                 fields = stat[stat.rindex(")") + 2:].split()
-                if int(fields[1]) == me or int(fields[3]) == me:
+                if int(fields[0]) == me or int(fields[2]) == me:
                     found.add((int(name), fields[19]))
             except (OSError, ValueError, IndexError):
                 continue

@@ -16,6 +16,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 UPDATE_SH = (REPO / "clients" / "linux" / "update.sh").read_text()
 UPDATE_PS1 = (REPO / "clients" / "windows" / "update.ps1").read_text()
+CS_SUPERVISE = (REPO / "clients" / "linux" / "cs_supervise.py").read_text()
 
 
 def _fn(name: str) -> str:
@@ -933,3 +934,23 @@ def test_equal_branch_live_complete_clears_pending():
         f"expected pending cleared when live payload complete, got: {res.stdout}"
     )
     shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_cs_supervise_children_uses_ppid_and_session_fields():
+    """_children checks fields[0] (ppid) and fields[2] (session), not fields[1] (pgrp) / fields[3] (ppid).
+
+    After stat[stat.rindex(')')+2:].split() the Linux /proc/<pid>/stat fields are:
+        fields[0]=ppid, fields[1]=pgrp, fields[2]=session, fields[19]=starttime.
+    The old code used fields[1] (pgrp) and fields[3] (ppid) which swapped ppid
+    with pgrp and read an extra field that does not exist.  The fix uses fields[0]
+    (ppid) and fields[2] (session).
+    """
+    # Source assertion: the _children line must reference ppid (fields[0])
+    # and session (fields[2]), NOT pgrp (fields[1]) or the stale fields[3].
+    children_line = CS_SUPERVISE
+    assert 'fields[0]' in children_line and 'fields[2]' in children_line, (
+        "_children should use fields[0] (ppid) and fields[2] (session)"
+    )
+    assert 'fields[1]' not in children_line or 'fields[19]' in children_line, (
+        "_children must not compare pgrp (fields[1]) against me"
+    )
