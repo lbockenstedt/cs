@@ -27,6 +27,7 @@ version=0.01
 # $1 on $wladapter, deleting any existing profile of the same name first.
 _connect_open_build_profile() {
   local target_ssid="$1"
+  _net_may_act "open profile rebuild" || return 1
   nmcli -t -f NAME connection show | grep -Fxq "$target_ssid" && nmcli connection delete "$target_ssid"
   nmcli connection add type wifi con-name "$target_ssid" ifname "$wladapter" ssid "$target_ssid"
 }
@@ -39,6 +40,7 @@ _connect_open_build_profile() {
 #   $4 = track     — 1 (default) = adjust _reconnect_fails; 0 = don't.
 connect_open() {
   _wifi_allowed || return 1
+  _net_may_act "open Wi-Fi connect" || return 1
   local wait_time="${1:-180}" reset="${2:-}" scan_cap="${3:-}" track="${4:-1}"
   local target_ssid
   if ! target_ssid=$(_target_ssid); then
@@ -54,6 +56,7 @@ connect_open() {
       echo "  [radio] cycle deferred — adapter mid-connect/associated, letting it finish" | tee -a ${LOG_FILE}
     else
       echo "  [radio] cycling radio (reset=${reset:-no}, reconnect-fails=${_reconnect_fails:-0})" | tee -a ${LOG_FILE}
+      _net_may_act "radio cycle" || return 1
       nmcli radio wifi off
       nmcli radio wifi on
       _wait_radio_ready 15
@@ -71,8 +74,13 @@ connect_open() {
   # ---- Event-driven connect ------------------------------------------------
   # Same background-nmcli + wait-on-PID trick as connect_wifi: nmcli returns the
   # instant the link is ACTIVATED or dropped; $wait_time is only the backstop.
+  _net_may_act "nmcli activation" || return 1
   nmcli -w "$wait_time" connection up "$target_ssid" >/dev/null 2>&1 &
-  if _connect_outcome "$wait_time" $!; then
+  _connect_outcome "$wait_time" $!
+  local outcome=$?
+  # A reload left nmcli running: not a failed connect, do not count or retry it.
+  _net_deferred_rc "$outcome" && return "$outcome"
+  if (( outcome == 0 )); then
     if [[ "$track" == "1" ]]; then
       _reconnect_fails=0
       echo "  [connect] SUCCESS (open) — scan-wait ramp reset to 20s" | tee -a ${LOG_FILE}

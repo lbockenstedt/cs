@@ -31,6 +31,7 @@ version=0.01
 #                    failures must not pollute the genuine-reconnect ramp).
 connect_wifi() {
   _wifi_allowed || return 1
+  _net_may_act "Wi-Fi connect" || return 1
   local wait_time="${1:-180}" reset="${2:-}" scan_cap="${3:-}" track="${4:-1}"
 
   # Route by the SSID's auth type (_ssid_auth, network_common.sh): 802.1X goes
@@ -69,6 +70,7 @@ connect_wifi() {
       echo "  [radio] cycle deferred — adapter mid-connect/associated, letting it finish" | tee -a ${LOG_FILE}
     else
       echo "  [radio] cycling radio (reset=${reset:-no}, reconnect-fails=${_reconnect_fails:-0})" | tee -a ${LOG_FILE}
+      _net_may_act "radio cycle" || return 1
       nmcli radio wifi off
       nmcli radio wifi on
       _wait_radio_ready 15
@@ -90,8 +92,13 @@ connect_wifi() {
   # it does NOT block for the whole -w window, which is only a silent-AP
   # backstop. Waiting on the bg PID gives us that exit code the moment nmcli
   # finishes. This is load-bearing; see _connect_outcome (network_common.sh).
+  _net_may_act "nmcli activation" || return 1
   nmcli -w "$wait_time" device wifi connect "$target_ssid" password "$ssidpw" ifname "$wladapter" >/dev/null 2>&1 &
-  if _connect_outcome "$wait_time" $!; then
+  _connect_outcome "$wait_time" $!
+  local outcome=$?
+  # A reload left nmcli running: not a failed connect, do not count or retry it.
+  _net_deferred_rc "$outcome" && return "$outcome"
+  if (( outcome == 0 )); then
     if [[ "$track" == "1" ]]; then
       _reconnect_fails=0
       echo "  [connect] SUCCESS — scan-wait ramp reset to 20s" | tee -a ${LOG_FILE}
@@ -106,12 +113,33 @@ connect_wifi() {
   return 1
 }
 
+# _ssidpw_profile_cleanup NAME — delete a deferred ssidpw_fail attempt profile by its unique
+# name (never by SSID). 0 when it is gone or never existed; 1 (kept queued) when held or the
+# lookup/delete failed.
+_ssidpw_profile_cleanup() {
+  local uuid status
+  [[ "$1" == lm-ssidpw-fail-* ]] || return 0
+  _net_may_act "ssidpw_fail profile cleanup" || return 1
+  # The status is taken from the lookup itself (after an `if` whose test failed, $? is 0).
+  uuid=$(nmcli -g connection.uuid connection show id "$1" 2>/dev/null)
+  status=$?
+  if [[ "$status" -eq 0 ]]; then
+    [[ -n "$uuid" ]] && nmcli connection delete uuid "$uuid" >/dev/null 2>&1 && return 0
+    echo "  [ssidpw_fail] failed to delete deferred attempt profile $1" | tee -a "${LOG_FILE}"
+    return 1
+  fi
+  [[ "$status" -eq 10 ]] && return 0
+  echo "  [ssidpw_fail] failed to inspect deferred attempt profile $1 (nmcli status $status)" | tee -a "${LOG_FILE}"
+  return 1
+}
+
 # connect_wifi_fail — wrong-PSK attempt for the ssidpw_fail sim.
 # Use a uniquely named profile so cleanup cannot delete another connection.
 # PSK-only here — 1X wrong-password uses connect_1x_fail (connect_1x.sh).
 # Windows parity is a separate follow-up (cs#297).
 connect_wifi_fail() {
   _wifi_allowed || return 1
+  _net_may_act "ssidpw_fail attempt" || return 1
   local target_ssid attempt_id profile_name profile_uuid status connect_status
   local disable_status=0 enable_status=0 seen_status=0
   target_ssid=$(_target_ssid) || return 1
@@ -133,6 +161,7 @@ connect_wifi_fail() {
       return 0
     fi
     echo "  [ssidpw_fail] SSID not visible; cycling Wi-Fi radio before retrying" | tee -a "${LOG_FILE}"
+    _net_may_act "radio cycle" || return 1
     nmcli radio wifi off || disable_status=$?
     nmcli radio wifi on || enable_status=$?
     if (( disable_status != 0 || enable_status != 0 )); then
@@ -156,11 +185,19 @@ connect_wifi_fail() {
   fi
   profile_name="lm-ssidpw-fail-${attempt_id}"
   # Feed the password on stdin, not in the process arguments.
+  _net_may_act "nmcli activation" || return 1
   printf '%s\n' "$ssidpw" | nmcli --ask device wifi connect "$target_ssid" name "$profile_name" >/dev/null 2>&1 &
-  if wait "$!"; then
+  # _wait_child, not a bare wait: a USR1 reload must not end the wait while nmcli runs.
+  if _wait_child "$!"; then
     connect_status=0
   else
     connect_status=$?
+  fi
+  # A reload left nmcli running: its profile may still appear. Remove it in the next network
+  # section (after nmcli exited), never beside the live attempt.
+  if _net_deferred_rc "$connect_status"; then
+    _net_defer _ssidpw_profile_cleanup "$profile_name"
+    return 1
   fi
   # A failed attempt may not have created a profile; never delete by SSID.
   if profile_uuid=$(nmcli -g connection.uuid connection show id "$profile_name" 2>/dev/null); then

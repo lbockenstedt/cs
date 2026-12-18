@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import time
 
 import pytest
@@ -145,14 +146,28 @@ def test_usr1_interrupts_child_and_restores_before_return(tmp_path, transport_re
     dispatch = orchestrator.split('# Foreground lifecycle window:', 1)[1]
     dispatch = '# Foreground lifecycle window:' + dispatch.split('#Looping Script', 1)[0]
     dispatch = dispatch.replace('/usr/local/scripts/client_offline.sh', str(child))
+    marker_running = re.search(r"^_marker_running\(\) \{\n.*?^\}\n", orchestrator, re.S | re.M).group(0)
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
     harness = tmp_path / "orchestrator.sh"
-    harness.write_text('_sim_reload=0; _offline_pid=""; _sleep_pid=""\n'
+    # The real launch path: common.sh's supervised launch (cs_supervise.py) and its marker. The
+    # burst guard has its own tests; here it is off.
+    # No /proc off Linux: answer the process records from ps (start tick = pid), test only.
+    proc_shim = "" if sys.platform.startswith("linux") else (
+        '_proc_stat() { local o pp st; o=$(ps -o ppid=,state= -p "$1" 2>/dev/null) || return 1\n'
+        ' read -r pp st <<< "$o"; [[ -n $pp ]] || return 1; printf \'%s 0 %s %s\\n\' "$pp" "$1" "${st:0:1}"; }\n')
+    harness.write_text(f'source "{LINUX}/common.sh"\n' + proc_shim + marker_running +
+                       '_sim_reload=0; _offline_pid=""; _sleep_pid=""\n'
                        'client_offline=on; kill_switch=off; sim_phy=wireless\n'
                        'pgrep() { return 1; }\n'
+                       'rogue_dns_burst_guard_active() { return 1; }\n'
                        f'sim_transport_available() {{ return {0 if transport_ready else 1}; }}\n'
                        + trap_line + '\n' + dispatch)
-    proc = subprocess.Popen(["bash", str(harness)], env=env_for(tmp_path, TEST_REAL_SLEEP="1"),
-                            start_new_session=True)
+    env = env_for(tmp_path, TEST_REAL_SLEEP="1", _CS_SCRIPTS_DIR=str(scripts),
+                  _CS_SUPERVISOR=str(LINUX / "cs_supervise.py"))
+    if not sys.platform.startswith("linux"):
+        env["CS_SUPERVISE_TEST_SUBREAPER"] = "skip"   # no subreaper off Linux (test only)
+    proc = subprocess.Popen(["bash", str(harness)], env=env, start_new_session=True)
     try:
         if not transport_ready:
             assert proc.wait(timeout=5) == 0
@@ -168,6 +183,9 @@ def test_usr1_interrupts_child_and_restores_before_return(tmp_path, transport_re
         assert proc.wait(timeout=5) == 0
         assert (tmp_path / "actions").read_text().splitlines() == [
             "link set dev wlan0 down", "link set dev wlan0 up"]
+        # The window returned only after its supervisor proved everything finished; the
+        # completed marker is released by the next locked scan.
+        assert all("done " in m.read_text() for m in scripts.glob(".launch.*"))
     finally:
         # The test's mock shell sleep may leave its own command child; reap it.
         try:
