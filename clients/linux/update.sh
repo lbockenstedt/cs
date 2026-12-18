@@ -1,6 +1,5 @@
 #!/bin/bash
 version=0.01
-pkill -f firefox
 log="/usr/local/scripts/sim.log"
 debug="/usr/local/scripts/debug-update.log"
 # Ensure log files exist and are writable by the running user.
@@ -9,6 +8,26 @@ debug="/usr/local/scripts/debug-update.log"
 sudo -n touch "$log" "$debug" 2>/dev/null && sudo -n chmod a+w "$log" "$debug" 2>/dev/null || true
 echo "Update Script Version $version" | tee "$debug"
 echo "$(date)" | tee -a "$debug"
+
+# Close a stray Firefox, but never one a rogue_dns_burst worker owns. common.sh is
+# sourced in a subshell so its globals (version=, banner) never replace this script's;
+# that also makes this work standalone or sourced by startup.sh before common.sh loads.
+# Exit 0 = worker running (or process table unreadable), 1 = absent, 97 = helper missing.
+# Anything but "absent" skips the cleanup; the update below always continues.
+# The `if` keeps a normal "absent" status (1) from aborting a caller that runs `set -e`,
+# and the readability test keeps a missing common.sh from doing the same (older bash
+# aborts on a failed `source`); a helper already loaded by the caller is still used then.
+if (
+    common_sh="${_CS_SCRIPTS_DIR:-/usr/local/scripts}/common.sh"
+    [[ -r "$common_sh" ]] && { source "$common_sh" 2>/dev/null || true; }
+    declare -F standard_sim_running >/dev/null || exit 97
+    standard_sim_running rogue_dns_burst.sh
+); then burst_rc=0; else burst_rc=$?; fi
+case $burst_rc in
+    1) pkill -f firefox || true ;;
+    0) echo "rogue_dns_burst worker running; skipping Firefox cleanup" | tee -a "$debug" ;;
+    *) echo "cannot check for a rogue_dns_burst worker (common.sh helper unavailable); skipping Firefox cleanup" | tee -a "$debug" ;;
+esac
 source '/usr/local/scripts/ini-parser.sh'
 process_ini_file '/usr/local/scripts/simulation.conf'
 
@@ -29,6 +48,130 @@ repo_location=$(get_value 'simulation' 'repo_location')
 repo_branch=$(get_value 'simulation' 'repo_branch')
 
 source_found=false
+# cs_update_gate_protocol=2  (the scheduler arms rogue_dns_burst only when the installed
+# update.sh carries this marker: 2 = also defers on supervised launch markers, .launch.*.)
+# Script replacement is serialised with burst arming by the scripts lock, and deferred
+# (never forced) while a burst is reserved, static, restoring or running. A deferral sets
+# update.pending, which stops the next burst arming until a later run completes the copy.
+# Nothing is killed. config (simulation.conf, user-overrides.conf: kill switch, stop) is never
+# deferred. An unavailable or unreadable gate helper fails closed unless _burst_gate_fallback
+# proves from the files and process table (lock held) that no protocol burst exists. An older
+# updater cannot be made to honour this.
+_UPD_DIR="${_CS_SCRIPTS_DIR:-/usr/local/scripts}"
+# Open lock file $1 on fd 9 and take its flock within $2 seconds: 0 = held, 1 = busy (timed
+# out), 2 = unusable (cannot create/open, a symlink or non-regular file, the fd is not the
+# inode at the path, or flock itself errors). The lock is shared across accounts (the root
+# agent runs update.sh; the scheduler runs as the sim user), so it is created once at 0644
+# regardless of umask (O_EXCL: concurrent creators all end up on one inode) and opened for
+# append when writable, read-only otherwise (a local-filesystem flock needs no write access).
+# An existing lock is never replaced, unlinked or chmodded.
+# TWIN: common.sh _cs_lock_take has the identical body (update.sh cannot rely on common.sh).
+_burst_gate_lock_take() {
+  local lock=$1 rc
+  [[ -L $lock ]] && return 2
+  if [[ ! -e $lock ]]; then
+    python3 - "$lock" <<'PY' || return 2
+import os, sys
+os.umask(0o022)
+try:
+    os.close(os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644))
+except FileExistsError:
+    pass  # another process created it first; use that inode
+except OSError:
+    sys.exit(1)
+PY
+  fi
+  if [[ -w $lock ]]; then
+    { exec 9>>"$lock"; } 2>/dev/null || return 2
+  else
+    { exec 9<"$lock"; } 2>/dev/null || return 2
+  fi
+  python3 - "$lock" "${2:-30}" <<'PY'
+import fcntl, os, stat, sys, time
+path, end = sys.argv[1], time.time() + float(sys.argv[2])
+def same():
+    try:
+        fd, at = os.fstat(9), os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(fd.st_mode) and (fd.st_dev, fd.st_ino) == (at.st_dev, at.st_ino)
+if not same():
+    sys.exit(2)
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.time() >= end:
+            sys.exit(1)
+        time.sleep(0.1)
+    except OSError:
+        sys.exit(2)
+sys.exit(0 if same() else 2)  # the path must still name the inode now locked
+PY
+  rc=$?
+  (( rc == 0 )) || { exec 9>&-; } 2>/dev/null
+  return $rc
+}
+_burst_gate_begin() {
+    local rc
+    _burst_gate_lock_take "$_UPD_DIR/.scripts.lock" "${_cs_lock_secs:-60}"
+    rc=$?
+    if (( rc == 2 )); then
+        echo "update gate: cannot open the scripts lock; script copy deferred" | tee -a "$debug"; return 1
+    elif (( rc != 0 )); then
+        { date +%s > "$_UPD_DIR/update.pending"; } 2>/dev/null
+        echo "update gate: scripts lock busy; script copy deferred (update pending)" | tee -a "$debug"
+        return 1
+    fi
+    ( common_sh="$_UPD_DIR/common.sh"
+      [[ -r "$common_sh" ]] || exit 97
+      source "$common_sh" >/dev/null 2>&1 || exit 97
+      declare -F _burst_update_gate >/dev/null || exit 97
+      _burst_update_gate ) 9>&-
+    rc=$?
+    if (( rc == 97 )); then
+        _burst_gate_fallback; rc=$?
+    fi
+    if (( rc != 0 )); then
+        { date +%s > "$_UPD_DIR/update.pending"; } 2>/dev/null
+        { exec 9>&-; } 2>/dev/null
+        echo "update gate: rogue_dns_burst is reserved/active/restoring (or unverifiable); script copy deferred (update pending)" | tee -a "$debug" "$log"
+        return 1
+    fi
+    return 0
+}
+# Helper-free proof, run with the lock held (so nothing can arm meanwhile): no reservation,
+# no restore intent, state file absent or strict dhcp, and no process running from a burst
+# snapshot. Any doubt returns non-zero (defer).
+_burst_gate_fallback() {
+    local d="$_UPD_DIR" ps_out f
+    [[ -e "$d/rogue_dns_burst.launch" || -e "$d/rogue_restore.intent" ]] && return 1
+    # Without the marker helpers no launch marker can be told apart: any one defers.
+    for f in "$d"/.launch.* "$d"/.handoff.*; do [[ -e "$f" || -L "$f" ]] && return 1; done
+    ps_out=$(ps -eo args= 2>/dev/null) || return 1
+    [[ -n "$ps_out" ]] || return 1
+    printf '%s\n' "$ps_out" | grep -Eq '/\.burst-snapshots/[0-9a-f]{64}/' && return 1
+    [[ -e "$d/rogue_dns_burst.state" ]] || return 0
+    python3 - "$d/rogue_dns_burst.state" <<'PY' || return 1
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        s = json.load(f)
+except (OSError, ValueError, RecursionError):
+    sys.exit(1)
+sys.exit(0 if isinstance(s, dict) and s.get("phase") == "dhcp" else 1)
+PY
+    return 0
+}
+# End of a copy phase: release the lock. The update is no longer pending only on verified
+# success ($1 = ok); anything else keeps (or sets) update.pending so no burst arms ahead of it.
+_burst_gate_end() {
+    if [[ "${1:-}" == ok ]]; then rm -f "$_UPD_DIR/update.pending" 2>/dev/null
+    else { date +%s > "$_UPD_DIR/update.pending"; } 2>/dev/null; fi
+    { exec 9>&-; } 2>/dev/null
+    return 0
+}
 
 _return_or_exit() {
     if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
@@ -117,6 +260,47 @@ _safe_script_name() {
 }
 
 #------------------------------------------------------------
+# Verify required payload files exist in a base directory.
+# Every required file must be a regular file and not a symlink (-f alone
+# follows links, so -L is rejected explicitly).
+#
+# Checks:
+#   $base_dir/cs_supervise.py    — regular, non-empty, readable, executable
+#   $base_dir/rogue_dns_burst_v2.sh — regular, non-empty, readable, executable
+#     (executable is skipped when $2 is "source_clone": a git clone may not
+#      carry +x; the deployed copies are chmod'ed and then checked live)
+#   T3 pair at one of: $base_dir/t3/, $base_dir/, $base_dir/linux/
+#     (catalog.py + iot_catalog.json, both regular, readable, non-empty)
+#
+# Usage:
+#   Live deployment:  _required_payload_present /usr/local/scripts
+#   Web/cache tier:   _required_payload_present /usr/local/scripts
+#   GitHub clone:     _required_payload_present "linux" source_clone
+#                       (run from the clone root: checks linux/cs_supervise.py,
+#                        linux/rogue_dns_burst_v2.sh, and linux/t3, linux,
+#                        linux/linux for T3)
+#------------------------------------------------------------
+_required_payload_present() {
+    local base_dir="$1" mode="${2:-live}" _script
+    # Check cs_supervise.py and rogue_dns_burst_v2.sh: regular, non-empty,
+    # readable, and executable unless validating a source clone.
+    for _script in cs_supervise.py rogue_dns_burst_v2.sh; do
+        [[ ! -L "$base_dir/$_script" ]] || return 1
+        [[ -f "$base_dir/$_script" && -s "$base_dir/$_script" && -r "$base_dir/$_script" ]] || return 1
+        [[ "$mode" == source_clone || -x "$base_dir/$_script" ]] || return 1
+    done
+    # Check T3 pair: catalog.py + iot_catalog.json in any of three layouts
+    local _t3_layout
+    for _t3_layout in "$base_dir/t3" "$base_dir" "$base_dir/linux"; do
+        if [[ ! -L "$_t3_layout/catalog.py" && -f "$_t3_layout/catalog.py" && -s "$_t3_layout/catalog.py" && -r "$_t3_layout/catalog.py" && \
+              ! -L "$_t3_layout/iot_catalog.json" && -f "$_t3_layout/iot_catalog.json" && -s "$_t3_layout/iot_catalog.json" && -r "$_t3_layout/iot_catalog.json" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+#------------------------------------------------------------
 # Suppress duplicate nm-applet tray icon.
 # linux/nm-applet.desktop (Hidden=true) is distributed to ~/.config/autostart/
 # by the API/GitHub sync, overriding the system /etc/xdg/autostart/nm-applet.desktop.
@@ -200,6 +384,15 @@ prune_stale_desktops() {
 #------------------------------------------------------------
 copy_local_files() {
     local src_dir="$1"
+    # Defer script replacement (scripts, update.sh, VERSION) while a burst needs them stable.
+    # Config (kill switch, overrides) is applied regardless, and a deferral returns 3 so no
+    # caller reports the scripts as installed.
+    if ! _burst_gate_begin; then
+        [[ -f "$src_dir/simulation.conf" ]] && cp --remove-destination "$src_dir/simulation.conf" /usr/local/scripts/
+        [[ -f "$src_dir/user-overrides.conf" ]] && cp --remove-destination "$src_dir/user-overrides.conf" /usr/local/scripts/user-overrides.conf
+        chmod a+r /usr/local/scripts/simulation.conf /usr/local/scripts/user-overrides.conf 2>/dev/null || true
+        return 3
+    fi
     echo "Copying files from $src_dir..." | tee -a "$debug"
     shopt -s nullglob
     local sh_files=( "$src_dir"/*.sh )
@@ -227,26 +420,69 @@ copy_local_files() {
     done
     # Copy .py helpers (e.g. dhcp_fire.py used by dhcp_fail.sh). Invoked via
     # `python3 <path>` so they only need to be readable; chmod a+rw below.
-    (( ${#py_files[@]} )) && cp --remove-destination "${py_files[@]}" /usr/local/scripts/
-    # T3 IoT-fleet data: catalog.py + iot_catalog.json are canonical in the
-    # sibling clients/t3 tree (single source of truth for the IoT device fleet);
-    # iot_sim.sh (a linux .sh, synced above) reads them from /usr/local/scripts.
-    # Guarded by -f so an API-cache src_dir without the t3 sibling just skips them.
-    for _iot in "$src_dir/../t3/catalog.py" "$src_dir/../t3/iot_catalog.json"; do
-        [[ -f "$_iot" ]] && cp --remove-destination "$_iot" /usr/local/scripts/
+    for _f in "${py_files[@]}"; do
+        if ! cp --remove-destination "$_f" /usr/local/scripts/; then
+            echo "ERROR: failed to copy $(basename "$_f") — aborting VERSION commit" | tee -a "$debug" "$log"
+            _copy_ok=false
+        fi
     done
+    # Required: cs_supervise.py must be present in src_dir for IoT Linux.
+    if [[ ! -f "$src_dir/cs_supervise.py" ]]; then
+        echo "ERROR: cs_supervise.py missing from src_dir — aborting VERSION commit" | tee -a "$debug" "$log"
+        _copy_ok=false
+    fi
+    # Required: rogue_dns_burst_v2.sh must be present in src_dir.
+    if [[ ! -f "$src_dir/rogue_dns_burst_v2.sh" ]]; then
+        echo "ERROR: rogue_dns_burst_v2.sh missing from src_dir — aborting VERSION commit" | tee -a "$debug" "$log"
+        _copy_ok=false
+    fi
+    # T3 IoT-fleet data: catalog.py + iot_catalog.json are required for IoT.
+    # Accept three sibling/root layouts (one must be complete):
+    #   $src_dir/../t3/catalog.py + $src_dir/../t3/iot_catalog.json
+    #   $src_dir/t3/catalog.py     + $src_dir/t3/iot_catalog.json
+    #   $src_dir/catalog.py        + $src_dir/iot_catalog.json
+    _t3_found=false
+    for _layout in "$src_dir/../t3" "$src_dir/t3" "$src_dir"; do
+        if [[ -f "$_layout/catalog.py" && -f "$_layout/iot_catalog.json" ]]; then
+            _t3_found=true
+            for _iot in "$_layout/catalog.py" "$_layout/iot_catalog.json"; do
+                cp --remove-destination "$_iot" /usr/local/scripts/ || {
+                    echo "ERROR: failed to copy $(basename "$_iot") — aborting VERSION commit" | tee -a "$debug" "$log"
+                    _copy_ok=false
+                }
+            done
+            break
+        fi
+    done
+    if [[ "$_t3_found" != true ]]; then
+        echo "ERROR: required T3 files (catalog.py + iot_catalog.json) missing from any layout — aborting VERSION commit" | tee -a "$debug" "$log"
+        _copy_ok=false
+    fi
     # .json data files that arrive by NAME in src_dir (the API/content-hash tier
     # downloads iot_catalog.json into tmp_web via /api/scripts/list). The local-
     # install/GitHub tiers get it from the t3 sibling above instead.
+    # Track per-file cp failures so a missing JSON does not silently succeed.
     local json_files=( "$src_dir"/*.json )
-    (( ${#json_files[@]} )) && cp --remove-destination "${json_files[@]}" /usr/local/scripts/
+    if (( ${#json_files[@]} )); then
+        for _j in "${json_files[@]}"; do
+            cp --remove-destination "$_j" /usr/local/scripts/ || {
+                echo "ERROR: failed to copy $(basename "$_j") — aborting VERSION commit" | tee -a "$debug" "$log"
+                _copy_ok=false
+            }
+        done
+    fi
     # Never copy kill_switch.txt — gkill_switch is always fetched live at runtime
     local filtered_txt=()
     for _t in "${txt_files[@]}"; do
         [[ "$(basename "$_t")" == "kill_switch.txt" ]] && continue
         filtered_txt+=("$_t")
     done
-    (( ${#filtered_txt[@]} )) && cp --remove-destination "${filtered_txt[@]}" /usr/local/scripts/
+    for _t in "${filtered_txt[@]}"; do
+        cp --remove-destination "$_t" /usr/local/scripts/ || {
+            echo "ERROR: failed to copy $(basename "$_t") — aborting VERSION commit" | tee -a "$debug" "$log"
+            _copy_ok=false
+        }
+    done
     # Deploy .desktop files to the user autostart dir (~/.config/autostart/).
     # LXDE/Pi OS reads both /etc/xdg/autostart/ (system, root-owned) and
     # ~/.config/autostart/ (user, no sudo needed). User dir takes precedence,
@@ -321,13 +557,23 @@ copy_local_files() {
     if [[ "$_copy_ok" == true && -f "$src_dir/VERSION" ]]; then
         cp "$src_dir/VERSION" /usr/local/scripts/VERSION.new \
             && mv -f /usr/local/scripts/VERSION.new /usr/local/scripts/VERSION \
-            || echo "ERROR: VERSION commit failed" | tee -a "$debug" "$log"
+            || { echo "ERROR: VERSION commit failed" | tee -a "$debug" "$log"; _copy_ok=false; }
     elif [[ -f "$src_dir/VERSION" ]]; then
         echo "Skipping VERSION commit — one or more script copies failed" | tee -a "$debug" "$log"
     fi
     chmod a+rx /usr/local/scripts/*.sh 2>/dev/null || true
     chmod a+rx /usr/local/scripts/*.py 2>/dev/null || true
     chmod a+rw "$log" "$debug" 2>/dev/null || true
+    # Verify required payload is present in /usr/local/scripts; if not, gate
+    # _copy_ok and do not clear update.pending so the next cycle retries.
+    if [[ "$_copy_ok" == true ]]; then
+        if ! _required_payload_present /usr/local/scripts; then
+            _copy_ok=false
+        fi
+    fi
+    if [[ "$_copy_ok" == true ]]; then _burst_gate_end ok; return 0; fi
+    _burst_gate_end
+    return 1
 }
 
 #------------------------------------------------------------
@@ -456,6 +702,11 @@ if [[ "$web_server" == "on" && -n "$server_url" ]]; then
             echo "remote VERSION empty — skipping sync" | tee -a "$debug" "$log"
         elif [[ "$_decision" == "same" ]]; then
             echo "Already up to date (v$local_ver) — checking for config changes..." | tee -a "$debug" "$log"
+            # Only clear update.pending if the required payload is present.
+            # If payload is missing, keep pending and still fetch config.
+            if _required_payload_present /usr/local/scripts; then
+                rm -f "$_UPD_DIR/update.pending" 2>/dev/null   # scripts already current
+            fi
             # Scripts are current, but simulation.conf may have changed independently.
             # Always fetch and apply it so kill_switch / other config tweaks propagate
             # without requiring a full script version bump.
@@ -557,8 +808,13 @@ if [[ "$web_server" == "on" && -n "$server_url" ]]; then
             fi
 
             if [[ "$sync_ok" == true ]]; then
-                echo "Web server sync succeeded" | tee -a "$debug" "$log"
-                copy_local_files "$tmp_web"
+                echo "Web server download succeeded" | tee -a "$debug" "$log"
+                copy_local_files "$tmp_web"; _cl_rc=$?
+                case $_cl_rc in
+                    0) echo "Web server sync succeeded" | tee -a "$debug" "$log" ;;
+                    3) echo "Web server sync: scripts deferred (update pending); config applied" | tee -a "$debug" "$log" ;;
+                    *) echo "Web server sync: script copy FAILED (update pending)" | tee -a "$debug" "$log" ;;
+                esac
                 # Persist a copy of API-downloaded files as a local fallback cache.
                 # Prevents an older GitHub version from clobbering API-customised
                 # scripts and configs (e.g. per-device simulation.conf) when the
@@ -617,7 +873,7 @@ if [[ "$source_found" == false && "$web_server" == "on" && -f "$API_CACHE/VERSIO
         source_found=true
     elif [[ -n "$cache_ver" ]]; then
         echo "Applying cached API files (v$local_ver → v$cache_ver)..." | tee -a "$debug" "$log"
-        copy_local_files "$API_CACHE"
+        copy_local_files "$API_CACHE" || echo "API cache apply not complete (rc=$?); update pending, will retry" | tee -a "$debug" "$log"
         source_found=true
     fi
 fi
@@ -678,15 +934,53 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
         # API-current versions and doesn't clobber per-device simulation.conf
         # with the repo template.
         API_CACHE="/usr/local/scripts/.api-cache"
+        api_reseed_ok=true
         if [[ -d "$API_CACHE" ]]; then
             echo "Re-seeding repo from API cache after reset..." | tee -a "$debug"
-            [[ -f "$API_CACHE/simulation.conf" && -d configs ]] && \
-                cp "$API_CACHE/simulation.conf" configs/simulation.conf 2>/dev/null || true
-            if [[ -d linux ]]; then
-                cp "$API_CACHE"/*.sh  linux/ 2>/dev/null || true
-                cp "$API_CACHE"/*.txt linux/ 2>/dev/null || true
-                [[ -f "$API_CACHE/VERSION" ]] && cp "$API_CACHE/VERSION" linux/VERSION 2>/dev/null || true
+            # Required: cs_supervise.py must be present in API_CACHE.
+            if [[ ! -f "$API_CACHE/cs_supervise.py" ]]; then
+                echo "ERROR: API_CACHE/cs_supervise.py missing — re-seed fails" | tee -a "$debug" "$log"
+                api_reseed_ok=false
             fi
+            # Required: rogue_dns_burst_v2.sh must be present in API_CACHE.
+            if [[ ! -f "$API_CACHE/rogue_dns_burst_v2.sh" ]]; then
+                echo "ERROR: API_CACHE/rogue_dns_burst_v2.sh missing — re-seed fails" | tee -a "$debug" "$log"
+                api_reseed_ok=false
+            fi
+            # T3 payload: check API_CACHE/t3/ or API_CACHE root for catalog files.
+            _t3_ok=false
+            if [[ -f "$API_CACHE/t3/catalog.py" && -f "$API_CACHE/t3/iot_catalog.json" ]]; then
+                cp --remove-destination "$API_CACHE/t3/catalog.py" linux/catalog.py 2>/dev/null || api_reseed_ok=false
+                cp --remove-destination "$API_CACHE/t3/iot_catalog.json" linux/iot_catalog.json 2>/dev/null || api_reseed_ok=false
+                _t3_ok=true
+            elif [[ -f "$API_CACHE/catalog.py" && -f "$API_CACHE/iot_catalog.json" ]]; then
+                cp --remove-destination "$API_CACHE/catalog.py" linux/catalog.py 2>/dev/null || api_reseed_ok=false
+                cp --remove-destination "$API_CACHE/iot_catalog.json" linux/iot_catalog.json 2>/dev/null || api_reseed_ok=false
+                _t3_ok=true
+            fi
+            if [[ "$_t3_ok" != true ]]; then
+                echo "ERROR: T3 payload missing from API_CACHE — re-seed fails" | tee -a "$debug" "$log"
+                api_reseed_ok=false
+            fi
+            [[ -f "$API_CACHE/simulation.conf" && -d configs ]] && \
+                { cp "$API_CACHE/simulation.conf" configs/simulation.conf 2>/dev/null || api_reseed_ok=false; }
+            if [[ -d linux ]]; then
+                shopt -s nullglob
+                for _reseed in "$API_CACHE"/*.sh "$API_CACHE"/*.txt "$API_CACHE"/*.py; do
+                    [[ -f "$_reseed" ]] && { cp "$_reseed" linux/ 2>/dev/null || api_reseed_ok=false; }
+                done
+                unset _reseed
+                [[ -f "$API_CACHE/VERSION" ]] && \
+                    { cp "$API_CACHE/VERSION" linux/VERSION 2>/dev/null || api_reseed_ok=false; }
+            fi
+        fi
+        if [[ "$api_reseed_ok" != true ]]; then
+            echo "ERROR: API-cache re-seed FAILED (update pending)" | tee -a "$debug" "$log"
+            touch "$_UPD_DIR/update.pending" 2>/dev/null || true
+            source_found=true
+            api_reseed_failed=true
+        else
+            api_reseed_failed=false
         fi
 
         # Version check before copying — skip if already at this version
@@ -695,7 +989,12 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
         echo "Version check: local=$local_ver remote=$remote_ver" | tee -a "$debug"
         _vcmp=""
         [[ -n "$remote_ver" ]] && _vcmp=$(_version_cmp "$remote_ver" "$local_ver")
-        if [[ -z "$remote_ver" ]]; then
+        if [[ "${api_reseed_failed:-false}" == true ]]; then
+            # Re-seed failed: do not run version branches (equal/different/burst)
+            # that could rm update.pending or copy from GitHub.
+            echo "Re-seed failed — skipping version branches; update.pending remains" | tee -a "$debug" "$log"
+            source_found=true
+        elif [[ -z "$remote_ver" ]]; then
             echo "remote VERSION empty — skipping sync" | tee -a "$debug" "$log"
         elif [[ "$_vcmp" == "equal" ]]; then
             echo "Already up to date (v$local_ver) — checking for config changes..." | tee -a "$debug" "$log"
@@ -704,16 +1003,56 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
             # kill_switch propagate without requiring a script version bump.
             [[ -f "configs/simulation.conf" ]]     && cp --remove-destination "configs/simulation.conf"     /usr/local/scripts/simulation.conf
             [[ -f "configs/user-overrides.conf" ]]  && cp --remove-destination "configs/user-overrides.conf"  /usr/local/scripts/user-overrides.conf
+            # Only clear update.pending if the required payload is present.
+            # If payload is missing, keep pending and still apply config.
+            # Try the complete payload first (linux/ cs/worker + T3 pair).
+            _payload_ok=false
+            if _required_payload_present "linux" source_clone; then
+                _payload_ok=true
+            fi
+            # If complete payload is missing, fall back to the sibling t3
+            # layout at repo_root: t3/catalog.py + iot_catalog.json AND
+            # linux/ cs/worker (cs_supervise.py + rogue_dns_burst_v2.sh).
+            if [[ "$_payload_ok" != true ]]; then
+                _sibling_t3_ok=false
+                if [[ -f "t3/catalog.py" && -f "t3/iot_catalog.json" ]]; then
+                    _sibling_t3_ok=true
+                fi
+                if [[ "$_sibling_t3_ok" == true && \
+                      -f "linux/cs_supervise.py" && \
+                      -f "linux/rogue_dns_burst_v2.sh" ]]; then
+                    _payload_ok=true
+                fi
+            fi
+            # Additionally check live /usr/local/scripts payload before clearing pending.
+            _live_ok=false
+            if _required_payload_present /usr/local/scripts; then
+                _live_ok=true
+            fi
+            if [[ "$_payload_ok" == true && "$_live_ok" == true ]]; then
+                rm -f "$_UPD_DIR/update.pending" 2>/dev/null
+            else
+                echo "WARNING: required payload missing — keeping update.pending" | tee -a "$debug" "$log"
+                touch "$_UPD_DIR/update.pending" 2>/dev/null || true
+            fi
+            source_found=true
+        elif ! _burst_gate_begin; then
+            # Scripts wait; config (kill switch, overrides) never does.
+            [[ -f "configs/simulation.conf" ]]     && cp --remove-destination "configs/simulation.conf"     /usr/local/scripts/simulation.conf
+            [[ -f "configs/user-overrides.conf" ]] && cp --remove-destination "configs/user-overrides.conf" /usr/local/scripts/user-overrides.conf
+            echo "GitHub sync deferred: script replacement waits for the burst (update pending); config applied" | tee -a "$debug" "$log"
             source_found=true
         else
             # Sync on ANY difference (newer OR older) — see the web tier above:
             # a reset/rollback to a lower served VERSION must be applied.
             echo "Version differs (local $local_ver → served $remote_ver) — copying files..." | tee -a "$debug" "$log"
+            _gh_ok=true
             if cd linux 2>/dev/null; then
                 shopt -s nullglob
                 desktop_files=( *.desktop )
                 sh_files=( *.sh )
                 txt_files=( *.txt )
+                py_files=( *.py )
                 if [[ -f "10-rsyslog.conf" ]] && ! cmp -s "10-rsyslog.conf" /etc/rsyslog.d/10-rsyslog.conf 2>/dev/null; then
                     sudo -n cp 10-rsyslog.conf /etc/rsyslog.d/10-rsyslog.conf 2>/dev/null && \
                         { sudo -n systemctl restart rsyslog 2>/dev/null || sudo -n pkill -HUP rsyslogd 2>/dev/null || true; }
@@ -736,7 +1075,7 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                 # Copy all .sh except update.sh first; update.sh copied last
                 for _f in "${sh_files[@]}"; do
                     [[ "$_f" == "update.sh" ]] && continue
-                    cp --remove-destination "$_f" /usr/local/scripts/
+                    cp --remove-destination "$_f" /usr/local/scripts/ || _gh_ok=false
                 done
                 # Never copy kill_switch.txt — gkill_switch always fetched live
                 _filtered_txt=()
@@ -744,15 +1083,46 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                     [[ "$_t" == "kill_switch.txt" ]] && continue
                     _filtered_txt+=("$_t")
                 done
-                (( ${#_filtered_txt[@]} )) && cp --remove-destination "${_filtered_txt[@]}" /usr/local/scripts/
-                [[ -f "VERSION" ]] && cp --remove-destination VERSION /usr/local/scripts/VERSION
+                for _t in "${_filtered_txt[@]}"; do
+                    cp --remove-destination "$_t" /usr/local/scripts/ || _gh_ok=false
+                done
+                for _f in "${py_files[@]}"; do
+                    cp --remove-destination "$_f" /usr/local/scripts/ || _gh_ok=false
+                done
+                chmod a+rx /usr/local/scripts/*.py 2>/dev/null || true
                 cd ..
-                # T3 IoT-fleet data from the sibling t3 tree (single source of
-                # truth) — deployed alongside iot_sim.sh for the iot mode.
-                [[ -f "t3/catalog.py" ]]       && cp --remove-destination t3/catalog.py       /usr/local/scripts/
-                [[ -f "t3/iot_catalog.json" ]] && cp --remove-destination t3/iot_catalog.json /usr/local/scripts/
+                # Required: cs_supervise.py and rogue_dns_burst_v2.sh must be
+                # present in linux/ before deployment; missing files gate.
+                if [[ ! -f "linux/cs_supervise.py" ]]; then
+                    echo "ERROR: linux/cs_supervise.py missing — aborting GitHub sync" | tee -a "$debug" "$log"
+                    _gh_ok=false
+                fi
+                if [[ ! -f "linux/rogue_dns_burst_v2.sh" ]]; then
+                    echo "ERROR: linux/rogue_dns_burst_v2.sh missing — aborting GitHub sync" | tee -a "$debug" "$log"
+                    _gh_ok=false
+                fi
+                # T3 IoT-fleet data: catalog.py + iot_catalog.json are required.
+                # Accept all three layouts: t3/ (sibling), linux/t3/ (nested), linux/ (root).
+                _gh_t3_found=false
+                for _gh_t3_layout in "t3" "linux/t3" "linux"; do
+                    if [[ -f "$_gh_t3_layout/catalog.py" && -f "$_gh_t3_layout/iot_catalog.json" ]]; then
+                        _gh_t3_found=true
+                        for _gh_t3 in "$_gh_t3_layout/catalog.py" "$_gh_t3_layout/iot_catalog.json"; do
+                            cp --remove-destination "$_gh_t3" /usr/local/scripts/ || {
+                                echo "ERROR: failed to copy $_gh_t3 — aborting GitHub sync" | tee -a "$debug" "$log"
+                                _gh_ok=false
+                            }
+                        done
+                        break
+                    fi
+                done
+                if [[ "$_gh_t3_found" != true ]]; then
+                    echo "ERROR: required T3 files (catalog.py + iot_catalog.json) missing from any GitHub layout — aborting GitHub sync" | tee -a "$debug" "$log"
+                    _gh_ok=false
+                fi
             else
                 echo "WARNING: linux directory not found" | tee -a "$debug"
+                _gh_ok=false
             fi
 
             if cd configs 2>/dev/null; then
@@ -768,10 +1138,29 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                 cp linux/update.sh /usr/local/scripts/update.sh.new \
                     && chmod a+rx /usr/local/scripts/update.sh.new \
                     && mv -f /usr/local/scripts/update.sh.new /usr/local/scripts/update.sh \
-                    || true
+                    || _gh_ok=false
+            fi
+            # VERSION is committed last, only when every script copy succeeded, so a partial
+            # copy is retried and update.pending stays until it is verified.
+            if [[ "$_gh_ok" == true && -f "linux/VERSION" ]]; then
+                cp linux/VERSION /usr/local/scripts/VERSION.new \
+                    && mv -f /usr/local/scripts/VERSION.new /usr/local/scripts/VERSION || _gh_ok=false
             fi
             chmod a+rx /usr/local/scripts/*.sh 2>/dev/null || true
-            echo "GitHub sync succeeded" | tee -a "$debug" "$log"
+            if [[ "$_gh_ok" == true ]]; then
+                # Verify required payload is present in /usr/local/scripts;
+                # if not, gate _gh_ok and do not clear update.pending.
+                if ! _required_payload_present /usr/local/scripts; then
+                    _gh_ok=false
+                fi
+            fi
+            if [[ "$_gh_ok" == true ]]; then
+                _burst_gate_end ok
+                echo "GitHub sync succeeded" | tee -a "$debug" "$log"
+            else
+                _burst_gate_end
+                echo "GitHub sync: script copy FAILED (update pending)" | tee -a "$debug" "$log"
+            fi
             source_found=true
         fi
     else
@@ -786,8 +1175,13 @@ if [[ "$source_found" == false && "$smb_repo" == "on" && -n "$smb_address" ]]; t
     echo "Tier 4: Trying SMB ($smb_address)..." | tee -a "$debug"
     tmp_smb=$(mktemp -d)
     if smbclient "$smb_address" -N -c "lcd $tmp_smb; cd Scripts; prompt; mget *" 2>/dev/null; then
-        echo "SMB sync succeeded" | tee -a "$debug" "$log"
-        copy_local_files "$tmp_smb"
+        echo "SMB download succeeded" | tee -a "$debug" "$log"
+        copy_local_files "$tmp_smb"; _cl_rc=$?
+        case $_cl_rc in
+            0) echo "SMB sync succeeded" | tee -a "$debug" "$log" ;;
+            3) echo "SMB sync: scripts deferred (update pending); config applied" | tee -a "$debug" "$log" ;;
+            *) echo "SMB sync: script copy FAILED (update pending)" | tee -a "$debug" "$log" ;;
+        esac
         source_found=true
     else
         echo "SMB sync failed — falling through" | tee -a "$debug" "$log"
@@ -851,7 +1245,12 @@ chmod 0666 /tmp/client-sim-update.stamp 2>/dev/null \
 # duplicate loop; the running loop picks the change up on its next pass instead.
 _post_simsh=$(md5sum /usr/local/scripts/simulation.sh 2>/dev/null | awk '{print $1}')
 if [[ -n "$_pre_simsh" && "$_pre_simsh" != "$_post_simsh" && "$0" != *update.sh ]]; then
-    if bash -n /usr/local/scripts/simulation.sh 2>/dev/null; then
+    if declare -F _net_section_end >/dev/null && ! _net_section_end; then
+        # The loop's open network section still has a running nmcli child; exec would
+        # orphan it (marker held until a reboot). The loop's own changed-files check
+        # re-execs on a later pass once the section has drained.
+        echo "simulation.sh changed — re-exec deferred until the open network section drains" | tee -a "$debug" "$log"
+    elif bash -n /usr/local/scripts/simulation.sh 2>/dev/null; then
         echo "simulation.sh changed — re-exec'ing loop into new code (no reboot)" | tee -a "$debug" "$log"
         sudo shutdown -c 2>/dev/null || true   # cancel any legacy pending reboot
         exec bash /usr/local/scripts/simulation.sh

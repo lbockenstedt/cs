@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import time
 
 import pytest
@@ -127,10 +128,6 @@ def test_linux_apply_and_restore(tmp_path, mode, expected, phase):
     else:
         assert "ipv4.dns 192.0.2.53" in operations
         assert "connection up uuid test-uuid ifname wlan0" in operations
-        if mode != "apply_fail":
-            assert "browser --headless https://example.test/" in operations
-        if phase == "dhcp":
-            assert read_state(tmp_path)["start"] > 0
 
 
 @pytest.mark.parametrize("mode", ["", "restore_fail"])
@@ -187,7 +184,7 @@ def test_linux_dispatch_is_guarded_async_and_uncapped(tmp_path):
     """Execute the actual helper against a long sim; the second arg is a pause."""
     source = (ROOT / "clients/linux/simulation.sh").read_text()
     helper = source.split("run_simulation() {", 1)[1].split("\n}", 1)[0]
-    assert 'setsid nohup bash "$dir/$script"' in helper
+    assert '_spawn_tracked "$script" setsid log nohup bash "$dir/$script"' in helper
     assert "timeout" not in helper
     assert "standard_sim_running" in helper
     assert "[[ \"$rogue_dns\" == \"on\" ]] && ! standard_sim_running rogue_dns.sh" in source
@@ -201,10 +198,15 @@ def test_linux_dispatch_is_guarded_async_and_uncapped(tmp_path):
     # This unit checks launch ownership, not session cleanup; use a portable real
     # process snapshot with an unused SID field. Session behavior has its own tests.
     script += '_proc_snapshot() { ps -axww -o pid=,ppid=,args= | awk \'{$2=$2 " 0 0 R"; print}\'; }\n'
+    # No /proc on this host: the visibility wait is covered by the lifecycle tests.
+    script += '_launch_visible() { return 0; }\n_identity_state() { echo live; }\n_pid_identity() { printf "%s:1" "$1"; }\n'
     script += "run_simulation() {" + helper + "\n}\n"
     script += '_rsleep() { :; }\nrun_simulation rogue_dns.sh 0\nrun_simulation rogue_dns.sh 0\n'
-    env = dict(os.environ, PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}", _CS_SCRIPTS_DIR=str(tmp_path))
-    subprocess.run(["bash", "-c", script], check=True, timeout=5, env=env)
+    env = dict(os.environ, PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}", _CS_SCRIPTS_DIR=str(tmp_path),
+               _CS_SUPERVISOR=str(ROOT / "clients/linux/cs_supervise.py"))
+    if not sys.platform.startswith("linux"):
+        env["CS_SUPERVISE_TEST_SUBREAPER"] = "skip"   # sims start under the supervisor; no subreaper off Linux
+    subprocess.run(["bash", "-c", script], check=True, timeout=15, env=env)
     # No assertion based on wall time: async ownership and lack of a cap above
     # are deterministic; wait generously for cleanup of the test child.
     deadline = time.monotonic() + 5

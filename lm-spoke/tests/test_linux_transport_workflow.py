@@ -373,7 +373,7 @@ def test_common_sh_is_watched_for_reexec():
 def test_initial_connect_is_wifi_gated():
     """The first connect_wifi runs only when _wifi_allowed."""
     text = _read("simulation.sh")
-    assert "if _wifi_allowed; then\n  connect_wifi 30\nfi" in text
+    assert re.search(r"if _wifi_allowed; then\s+connect_wifi 30\s+fi", text)
 
 
 def _cache_worker_payload(tmp_path, *, usb=None, configured="wireless", status=None, extra=""):
@@ -623,6 +623,12 @@ connect_wifi() {{ echo "CONNECT wl=$wladapter el=$eadapter"; }}
 ea_down() {{ echo EA_DOWN; }}
 sudo() {{ echo "SUDO $*"; }}
 stop_standard_sims() {{ echo STOP; }}
+# No burst is running: the outer hold is not taken and the network block runs.
+standard_sim_running() {{ return 1; }}
+pause_for_rogue_dns_burst() {{ return 1; }}
+# The block is one network section (common.sh); here it always begins.
+_net_section_begin() {{ return 0; }}
+_net_section_end() {{ :; }}
 {helpers}
 sim_phy="{phy}"; ssid=lab; ssidpw=pw; z=0; LOG_FILE=/dev/null
 {presets}
@@ -637,10 +643,11 @@ echo END
 def _outer_block(source=None):
     """Return the live outer block: from after _run_apt_once() through the first standard connect."""
     text = source if source is not None else _read("simulation.sh")
-    m = re.search(r"^_run_apt_once\(\) \{\n.*?^\}\n(.*?^if _wifi_allowed; then\n  connect_wifi 30\nfi\n)",
+    m = re.search(r"^_run_apt_once\(\) \{\n.*?^\}\n(.*?^  if _wifi_allowed; then\n    connect_wifi 30\n  fi\n)",
                   text, re.M | re.S)
     assert m, "outer T3 + standard block not found in simulation.sh"
-    return m.group(1)
+    # The first connect sits inside the pause gate, so close that gate here.
+    return m.group(1) + "fi\n"
 
 
 def _inner_recheck_block():
@@ -775,7 +782,7 @@ def test_outer_guard_is_after_t3_and_before_standard_connect():
     text = _read("simulation.sh")
     t3 = text.index("if type -t detect_t3_pci")
     gate = text.index("if ! sim_transport_available; then")
-    attempt = text.index("if _wifi_allowed; then\n  connect_wifi 30")
+    attempt = re.search(r"if _wifi_allowed; then\s+connect_wifi 30", text).start()
     assert t3 < gate < attempt
     assert "if [[ \"$sim_phy\" == unknown ]]; then\n  report_status 0" not in text
 
@@ -1034,7 +1041,10 @@ def test_parent_launches_dhcp_fail_with_its_resolved_phy(tmp_path, sim_phy_line,
             + sim_phy_line + fn + "\n_rsleep() { :; }\nrun_simulation dhcp_fail.sh 1\nwait\n")
     result = subprocess.run(
         ["bash", "-c", body],
-        env={"PATH": f"{bindir}:/usr/bin:/bin", "CALLS": str(calls), "_CS_SCRIPTS_DIR": str(scripts)},
+        # Sims start under the launch supervisor (cs_supervise.py); off Linux it has no subreaper.
+        env={"PATH": f"{bindir}:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "CALLS": str(calls),
+             "_CS_SCRIPTS_DIR": str(scripts), "_CS_SUPERVISOR": str(LINUX / "cs_supervise.py"),
+             **({} if sys.platform.startswith("linux") else {"CS_SUPERVISE_TEST_SUBREAPER": "skip"})},
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr

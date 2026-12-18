@@ -74,6 +74,7 @@ _ssid_auth() {
 delete_matching_connections() {
   # Wired and no-radio sims own no Wi-Fi profiles, so they must never delete one.
   _wifi_allowed || return 0
+  _net_may_act "profile cleanup" || return 1
   while IFS= read -r conn; do
     [[ -n "$conn" ]] && sudo nmcli con del "$conn"
   done < <(nmcli -t -f NAME con show 2>/dev/null | grep 'PSK' || true)
@@ -127,8 +128,10 @@ _wifi_allowed() {
 # device itself. $1 = backstop cap in seconds.
 _wait_radio_ready() {
   local cap="${1:-15}" i st
+  _net_may_act "radio wait" || return 1
   echo "  [radio] waiting up to ${cap}s for wifi radio to leave 'unavailable'..." | tee -a ${LOG_FILE}
   for ((i=0; i<cap; i++)); do
+    _net_reload_pending && return 1
     st=$(nmcli -t -f DEVICE,TYPE,STATE device status 2>/dev/null | grep ':wifi:' | head -1)
     if [[ -n "$st" && "$st" != *":unavailable" ]]; then
       echo "  [radio] ready after ${i}s (state: ${st##*:})" | tee -a ${LOG_FILE}
@@ -157,9 +160,12 @@ _wait_radio_ready() {
 _wait_ssid_seen() {
   local ssid="$1" cap="${2:-20}" i scan_list list_status list_failed=0
   [[ -z "$ssid" ]] && return 1
+  # Held or reload pending: 2, "not a valid miss", so no caller counts it as one.
+  _net_may_act "SSID scan" || return 2
   echo "  [scan] waiting up to ${cap}s for SSID '${ssid}' to appear (reconnect-fails=${_reconnect_fails:-0})..." | tee -a ${LOG_FILE}
   nmcli device wifi rescan >/dev/null 2>&1 || true
   for ((i=0; i<cap; i++)); do
+    _net_reload_pending && return 2
     # Capture the list and its exit status separately, so a failed nmcli is
     # never mistaken for a valid list that simply lacks the SSID.
     if scan_list=$(nmcli -t --escape no -f SSID device wifi list 2>/dev/null); then
@@ -202,10 +208,64 @@ _wait_ssid_seen() {
 # FAILURE on every connect the instant the SSID was found). $1 (cap) is kept for
 # signature compatibility with every existing caller.
 _connect_outcome() {
-  local nm_pid="$2"
-  wait "$nm_pid" 2>/dev/null
-  return $?
+  _wait_child "$2"
 }
+
+# _wait_child PID — wait for a background nmcli of THIS shell and return its exit status, or
+# _NET_DEFERRED (200) when a config reload asks the scheduler to move on first.
+#
+# It never blocks in bash's `wait` while the child runs. A trapped signal (the scheduler's
+# USR1 reload trap) cuts `wait` short without waiting for or stopping the child, and one that
+# lands just before `wait` starts would not wake it at all; so the child is polled (kill -0,
+# then a short foreground sleep, after which bash runs any pending trap) and `wait` only
+# collects the status of a child already gone. An early return is never taken as "finished".
+# When the child belongs to an open network section (tracked by pid and start time, common.sh
+# _net_section_track) and a reload is pending, _wait_child returns _NET_DEFERRED within one
+# poll: the child keeps running and stays tracked, the section stays open (no other scheduler
+# can arm, see _net_section_end), and _net_may_act holds every further network action of this
+# scheduler until the child is proved gone, while the loop goes on to reload, report status
+# and apply the kill switch. nmcli is never killed: that would not cancel the NetworkManager
+# activation it requested. Outside a section (nothing to hold it) it keeps waiting. If bash
+# reaped the child and its pid was reused meanwhile, kill -0 sees the new process: this waits
+# longer (a reload still returns at once for a tracked child), never shorter.
+_wait_child() {
+  local pid="$1" rc again tracked=0
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 127
+  declare -F _net_section_track >/dev/null && _net_section_track "$pid" && tracked=1
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( tracked )) && [[ "${_sim_reload:-0}" == 1 ]]; then
+      echo "  [connect] reload requested while nmcli (pid $pid) runs: not waiting for it; network work is held until it exits" | tee -a "${LOG_FILE:-/dev/null}"
+      return "${_NET_DEFERRED:-200}"
+    fi
+    sleep "${_WAIT_CHILD_POLL:-0.2}"
+  done
+  wait "$pid" 2>/dev/null
+  rc=$?
+  # A signal cut the status collection short: take the recorded status when bash has it.
+  if (( rc > 128 )); then
+    wait "$pid" 2>/dev/null
+    again=$?
+    (( again == 127 )) || rc=$again
+  fi
+  (( tracked )) && _net_section_untrack "$pid"
+  return "$rc"
+}
+
+# Without common.sh's network-section API (a helper sourced on its own, as in the unit tests)
+# there is no section to hold: only a pending reload stops new work. The scheduler always
+# sources common.sh first, whose definitions are the real ones.
+declare -F _net_may_act >/dev/null || _net_may_act() { [[ "${_sim_reload:-0}" != 1 ]]; }
+declare -F _net_reload_pending >/dev/null || _net_reload_pending() { [[ "${_sim_reload:-0}" == 1 ]]; }
+declare -F _net_defer >/dev/null || _net_defer() { :; }
+
+# _nm_bg ARGS... — run `nmcli ARGS` (its own -w cap included) through _wait_child, so a reload
+# does not wait out a blocking call. Same statuses as _wait_child.
+_nm_bg() {
+  nmcli "$@" >/dev/null 2>&1 &
+  _wait_child "$!"
+}
+# 0 when a helper status means "a reload left a network child running" (stop, do not retry).
+_net_deferred_rc() { [[ "$1" == "${_NET_DEFERRED:-200}" ]]; }
 
 # _wait_wlan_adapter — poll until a wlan adapter appears. Replaces the blind
 # `sleep 15` that used to precede wladapter re-detection in the recovery paths.
@@ -214,6 +274,7 @@ _connect_outcome() {
 _wait_wlan_adapter() {
   local cap="${1:-15}" i
   for ((i=0; i<cap; i++)); do
+    _net_reload_pending && return 1
     detect_wlan_adapter
     [[ -n "$wladapter" ]] && return 0
     sleep 1
@@ -231,6 +292,8 @@ _wait_wlan_adapter() {
 _wait_gateway() {
   local gw="$1" cap="${2:-10}" tmo attempts=0
   [[ -z "$gw" ]] && return 1
+  # A reload pending or a held section: not reachable for now (nothing waits it out).
+  _net_may_act "gateway check" || return 1
   # Per-ping timeout tolerant of a slow-but-alive gateway under load — the old
   # fixed -W1 false-negated on any RTT >1s and triggered spurious recoveries.
   tmo=$(gw_ping_timeout_s 2>/dev/null); [[ "$tmo" =~ ^[0-9]+$ ]] || tmo=4
@@ -238,6 +301,7 @@ _wait_gateway() {
   # Return the instant any ping replies. Poll until the cap elapses, but always
   # try at least 5 times (any single reply = gateway up).
   while (( attempts < 5 || $(date +%s) < end )); do
+    _net_reload_pending && return 1
     ping -c1 -W"$tmo" "$gw" >/dev/null 2>&1 && return 0
     attempts=$((attempts + 1))
     sleep 1
@@ -258,7 +322,7 @@ ea_is_mgmt() {
 ea_down() {
   if ea_is_mgmt; then
     echo "Blocked ethernet shutdown — management IP active on $eadapter" | tee -a ${LOG_FILE}
-  elif [[ -n "$eadapter" ]]; then
+  elif [[ -n "$eadapter" ]] && _net_may_act "wired adapter down"; then
     sudo ip link set dev "$eadapter" down
   fi
 }
