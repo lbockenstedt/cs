@@ -661,7 +661,7 @@ def test_required_payload_present_rejects_empty_and_unexecutable():
     )
     shutil.rmtree(tmp, ignore_errors=True)
 
-    # --- helper returns 1: zero-length catalog.py (not checked by function, only -f/-r) ---
+    # --- helper returns 1: zero-length catalog.py (now checked with -s) ---
     tmp = Path("/tmp/test_required_payload_present_zero_catalog")
     if tmp.exists():
         shutil.rmtree(tmp)
@@ -680,9 +680,59 @@ def test_required_payload_present_rejects_empty_and_unexecutable():
         'echo "rc=$?"\n'
     )
     res = _run(script, tmp)
-    # catalog.py only checked with -f/-r, not -s, so zero-length passes
-    assert "rc=0" in res.stdout, (
-        f"expected rc=0 for zero-length catalog.py (not enforced), got: {res.stdout}"
+    # catalog.py now checked with -s (non-empty), so zero-length fails
+    assert "rc=1" in res.stdout, (
+        f"expected rc=1 for zero-length catalog.py, got: {res.stdout}"
+    )
+    shutil.rmtree(tmp, ignore_errors=True)
+
+    # --- helper returns 1: catalog.py path is a directory (not a file) ---
+    tmp = Path("/tmp/test_required_payload_present_reject_catalog_dir")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    (tmp / "cs_supervise.py").write_text("# supervisor\n")
+    os.chmod(tmp / "cs_supervise.py", 0o755)
+    (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    os.chmod(tmp / "rogue_dns_burst_v2.sh", 0o755)
+    (tmp / "t3").mkdir(exist_ok=True)
+    # Make catalog.py a directory instead of a file
+    (tmp / "t3" / "catalog.py").mkdir(exist_ok=True)
+    (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        + src +
+        '_required_payload_present "' + str(tmp) + '"\n'
+        'echo "rc=$?"\n'
+    )
+    res = _run(script, tmp)
+    assert "rc=1" in res.stdout, (
+        f"expected rc=1 for directory catalog.py, got: {res.stdout}"
+    )
+    shutil.rmtree(tmp, ignore_errors=True)
+
+    # --- helper returns 1: iot_catalog.json path is a directory (not a file) ---
+    tmp = Path("/tmp/test_required_payload_present_reject_iot_dir")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    (tmp / "cs_supervise.py").write_text("# supervisor\n")
+    os.chmod(tmp / "cs_supervise.py", 0o755)
+    (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    os.chmod(tmp / "rogue_dns_burst_v2.sh", 0o755)
+    (tmp / "t3").mkdir(exist_ok=True)
+    (tmp / "t3" / "catalog.py").write_text("# catalog\n")
+    # Make iot_catalog.json a directory instead of a file
+    (tmp / "t3" / "iot_catalog.json").mkdir(exist_ok=True)
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        + src +
+        '_required_payload_present "' + str(tmp) + '"\n'
+        'echo "rc=$?"\n'
+    )
+    res = _run(script, tmp)
+    assert "rc=1" in res.stdout, (
+        f"expected rc=1 for directory iot_catalog.json, got: {res.stdout}"
     )
     shutil.rmtree(tmp, ignore_errors=True)
 
@@ -903,11 +953,12 @@ def test_equal_github_sibling_t3_layout_accepted_and_missing_keeps_pending():
             # _required_payload_present inline
             '_required_payload_present() {\n'
             '    local base_dir="$1"\n'
-            '    [[ -f "$base_dir/cs_supervise.py" ]] || return 1\n'
-            '    [[ -f "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1\n'
+            '    [[ -s "$base_dir/cs_supervise.py" && -x "$base_dir/cs_supervise.py" && -r "$base_dir/cs_supervise.py" ]] || return 1\n'
+            '    [[ -s "$base_dir/rogue_dns_burst_v2.sh" && -x "$base_dir/rogue_dns_burst_v2.sh" && -r "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1\n'
             '    local _t3_layout\n'
             '    for _t3_layout in "$base_dir/t3" "$base_dir" "$base_dir/linux"; do\n'
-            '        if [[ -f "$_t3_layout/catalog.py" && -f "$_t3_layout/iot_catalog.json" ]]; then\n'
+            '        if [[ -s "$_t3_layout/catalog.py" && -r "$_t3_layout/catalog.py" && \\'
+            '              -f "$_t3_layout/iot_catalog.json" && -s "$_t3_layout/iot_catalog.json" && -r "$_t3_layout/iot_catalog.json" ]]; then\n'
             '            return 0\n'
             '        fi\n'
             '    done\n'
@@ -1116,6 +1167,35 @@ def test_equal_branch_live_missing_worker_keeps_pending():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+# --- Directory path case: base_dir is a directory (not a file) ---
+def test_required_payload_present_rejects_directory_path():
+    """_required_payload_present returns 1 when base_dir is a directory (cs_supervise.py path resolves to directory)."""
+    tmp = Path("/tmp/test_required_payload_present_reject_dir_path")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    # Create a subdirectory at the expected path for cs_supervise.py
+    (tmp / "linux").mkdir(exist_ok=True)
+    # Make cs_supervise.py path be a directory (not a file)
+    (tmp / "cs_supervise.py").mkdir(exist_ok=True)
+    (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    os.chmod(tmp / "rogue_dns_burst_v2.sh", 0o755)
+    (tmp / "t3").mkdir(exist_ok=True)
+    (tmp / "t3" / "catalog.py").write_text("# catalog\n")
+    (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        + src +
+        '_required_payload_present "' + str(tmp) + '"\n'
+        'echo "rc=$?"\n'
+    )
+    res = _run(script, tmp)
+    assert "rc=1" in res.stdout, (
+        f"expected rc=1 for directory path (cs_supervise.py is dir), got: {res.stdout}"
+    )
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_equal_branch_live_complete_clears_pending():
     """Equal branch: live /usr/local/scripts complete clears update.pending."""
     tmp = Path("/tmp/test_equal_branch_live_complete")
@@ -1177,6 +1257,33 @@ def test_equal_branch_live_complete_clears_pending():
     res = _run(script, tmp)
     assert "pending_exists=false" in res.stdout, (
         f"expected pending cleared when live payload complete, got: {res.stdout}"
+    )
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+# --- Directory path case: base_dir is a directory (not a file) ---
+def test_required_payload_present_rejects_directory_path():
+    """_required_payload_present returns 1 when base_dir is a directory (cs_supervise.py path resolves to directory)."""
+    tmp = Path("/tmp/test_required_payload_present_reject_dir_path")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    (tmp / "cs_supervise.py").mkdir(exist_ok=True)
+    (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    os.chmod(tmp / "rogue_dns_burst_v2.sh", 0o755)
+    (tmp / "t3").mkdir(exist_ok=True)
+    (tmp / "t3" / "catalog.py").write_text("# catalog\n")
+    (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
+    src = _fn("_required_payload_present")
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        + src +
+        '_required_payload_present "' + str(tmp) + '"\n'
+        'echo "rc=$?"\n'
+    )
+    res = _run(script, tmp)
+    assert "rc=1" in res.stdout, (
+        f"expected rc=1 for directory path (cs_supervise.py is dir), got: {res.stdout}"
     )
     shutil.rmtree(tmp, ignore_errors=True)
 
