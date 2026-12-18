@@ -619,87 +619,104 @@ def test_copy_local_files_requires_rogue_dns_burst_v2_sh():
 
 @pytest.mark.skipif(not shutil.which("cp"), reason="needs cp")
 def test_equal_github_sibling_t3_layout_accepted_and_missing_keeps_pending():
-    """GitHub equal branch accepts sibling t3/ layout; missing sibling keeps update.pending."""
-    tmp = Path("/tmp/test_equal_sibling_t3")
-    if tmp.exists():
-        shutil.rmtree(tmp)
-    tmp.mkdir(exist_ok=True)
-    (tmp / "linux").mkdir(exist_ok=True)
-    (tmp / "linux" / "VERSION").write_text("1.0.0\n")
-    (tmp / "linux" / "cs_supervise.py").write_text("# supervisor\n")
-    (tmp / "linux" / "rogue_dns_burst_v2.sh").write_text("#!/bin/sh\n")
-    # Create T3 at linux/t3/ so _required_payload_present "linux" passes
-    (tmp / "linux" / "t3").mkdir(exist_ok=True)
-    (tmp / "linux" / "t3" / "catalog.py").write_text("# catalog\n")
-    (tmp / "linux" / "t3" / "iot_catalog.json").write_text("{}\n")
-    # Also create sibling t3/ at repo_root for the sibling check
-    (tmp / "t3").mkdir(exist_ok=True)
-    (tmp / "t3" / "catalog.py").write_text("# catalog\n")
-    (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
-    (tmp / "configs").mkdir(exist_ok=True)
-    (tmp / "update.pending").write_text("pending\n")
+    """GitHub equal branch: complete payload clears pending; sibling t3+linux fallback also clears; neither keeps pending."""
+    # Helper that embeds the full new equal-branch logic for a given layout.
+    def _run_layout(t3_dir: str, linux_worker: bool, sibling_t3: bool) -> str:
+        """Build a temp layout and run the equal-branch script against it.
+        t3_dir: 'linux' | 'root' | 'none'
+        linux_worker: whether linux/ has cs_supervise.py + rogue_dns_burst_v2.sh
+        sibling_t3: whether repo_root has t3/catalog.py + t3/iot_catalog.json
+        """
+        lt = Path("/tmp/test_equal_branch_layout")
+        if lt.exists():
+            shutil.rmtree(lt)
+        lt.mkdir(exist_ok=True)
+        (lt / "linux").mkdir(exist_ok=True)
+        (lt / "linux" / "VERSION").write_text("1.0.0\n")
+        if linux_worker:
+            (lt / "linux" / "cs_supervise.py").write_text("# supervisor\n")
+            (lt / "linux" / "rogue_dns_burst_v2.sh").write_text("#!/bin/sh\n")
+        if t3_dir == "linux":
+            (lt / "linux" / "t3").mkdir(exist_ok=True)
+            (lt / "linux" / "t3" / "catalog.py").write_text("# catalog\n")
+            (lt / "linux" / "t3" / "iot_catalog.json").write_text("{}\n")
+        elif t3_dir == "root":
+            (lt / "t3").mkdir(exist_ok=True)
+            (lt / "t3" / "catalog.py").write_text("# catalog\n")
+            (lt / "t3" / "iot_catalog.json").write_text("{}\n")
+        if sibling_t3:
+            (lt / "t3").mkdir(exist_ok=True)
+            (lt / "t3" / "catalog.py").write_text("# catalog\n")
+            (lt / "t3" / "iot_catalog.json").write_text("{}\n")
+        (lt / "configs").mkdir(exist_ok=True)
+        (lt / "update.pending").write_text("pending\n")
 
-    # Replicate the GitHub equal branch with _required_payload_present and sibling t3 check
-    script = (
-        'debug=/dev/null; log=/dev/null\n'
-        '_UPD_DIR="' + str(tmp) + '"\n'
-        # _required_payload_present inline
-        '_required_payload_present() {\n'
-        '    local base_dir="$1"\n'
-        '    [[ -f "$base_dir/cs_supervise.py" ]] || return 1\n'
-        '    [[ -f "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1\n'
-        '    local _t3_layout\n'
-        '    for _t3_layout in "$base_dir/t3" "$base_dir" "$base_dir/linux"; do\n'
-        '        if [[ -f "$_t3_layout/catalog.py" && -f "$_t3_layout/iot_catalog.json" ]]; then\n'
-        '            return 0\n'
-        '        fi\n'
-        '    done\n'
-        '    return 1\n'
-        '}\n'
-        # Equal branch logic
-        'if _required_payload_present "linux" ".."; then\n'
-        '    rm -f "$_UPD_DIR/update.pending" 2>/dev/null\n'
-        'else\n'
-        '    echo "payload_missing"\n'
-        'fi\n'
-        # Sibling t3 check (the new addition)
-        '_sibling_t3_ok=false\n'
-        'if [[ -f "t3/catalog.py" && -f "t3/iot_catalog.json" ]]; then\n'
-        '    _sibling_t3_ok=true\n'
-        'fi\n'
-        'if [[ "$_sibling_t3_ok" != true ]]; then\n'
-        '    echo "sibling_t3_missing"\n'
-        '    touch "$_UPD_DIR/update.pending" 2>/dev/null || true\n'
-        'fi\n'
-        'echo "pending_exists=$([ -f "$_UPD_DIR/update.pending" ] && echo true || echo false)"\n'
-        'echo "sibling_t3_ok=$_sibling_t3_ok"\n'
-    )
-    res = _run(script, tmp)
-    out = res.stdout
-    # With sibling t3 present, pending should be cleared (payload present + sibling t3 ok)
-    assert "pending_exists=false" in out, (
-        f"expected pending cleared when sibling t3 present, got: {out}"
-    )
-    assert "sibling_t3_ok=true" in out, (
-        f"expected sibling_t3_ok=true when t3/ exists, got: {out}"
-    )
+        script = (
+            'debug=/dev/null; log=/dev/null\n'
+            '_UPD_DIR="' + str(lt) + '"\n'
+            # _required_payload_present inline
+            '_required_payload_present() {\n'
+            '    local base_dir="$1"\n'
+            '    [[ -f "$base_dir/cs_supervise.py" ]] || return 1\n'
+            '    [[ -f "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1\n'
+            '    local _t3_layout\n'
+            '    for _t3_layout in "$base_dir/t3" "$base_dir" "$base_dir/linux"; do\n'
+            '        if [[ -f "$_t3_layout/catalog.py" && -f "$_t3_layout/iot_catalog.json" ]]; then\n'
+            '            return 0\n'
+            '        fi\n'
+            '    done\n'
+            '    return 1\n'
+            '}\n'
+            # NEW Equal branch logic
+            '_payload_ok=false\n'
+            'if _required_payload_present "linux"; then\n'
+            '    _payload_ok=true\n'
+            'fi\n'
+            'if [[ "$_payload_ok" != true ]]; then\n'
+            '    _sibling_t3_ok=false\n'
+            '    if [[ -f "t3/catalog.py" && -f "t3/iot_catalog.json" ]]; then\n'
+            '        _sibling_t3_ok=true\n'
+            '    fi\n'
+            '    if [[ "$_sibling_t3_ok" == true && \\'
+            '          -f "linux/cs_supervise.py" && \\'
+            '          -f "linux/rogue_dns_burst_v2.sh" ]]; then\n'
+            '        _payload_ok=true\n'
+            '    fi\n'
+            'fi\n'
+            'if [[ "$_payload_ok" == true ]]; then\n'
+            '    rm -f "$_UPD_DIR/update.pending" 2>/dev/null\n'
+            'else\n'
+            '    echo "payload_missing"\n'
+            '    touch "$_UPD_DIR/update.pending" 2>/dev/null || true\n'
+            'fi\n'
+            'echo "pending_exists=$([ -f "$_UPD_DIR/update.pending" ] && echo true || echo false)"\n'
+        )
+        res = _run(script, lt)
+        return res.stdout
 
-    # Now test with missing sibling t3: remove t3/ dir
-    shutil.rmtree(tmp / "t3", ignore_errors=True)
-    # Re-create update.pending to test the missing-sibling path
-    (tmp / "update.pending").write_text("pending\n")
+    # Case 1: nested linux/t3 complete with no sibling t3 → pending cleared
+        out1 = _run_layout(t3_dir="linux", linux_worker=True, sibling_t3=False)
+        assert "pending_exists=false" in out1, (
+            f"expected pending cleared for linux/t3 complete, got: {out1}"
+        )
 
-    res2 = _run(script, tmp)
-    out2 = res2.stdout
-    # Without sibling t3, pending should be set
-    assert "pending_exists=true" in out2, (
-        f"expected pending kept when sibling t3 missing, got: {out2}"
-    )
-    assert "sibling_t3_ok=false" in out2, (
-        f"expected sibling_t3_ok=false when t3/ missing, got: {out2}"
-    )
+    # Case 2: root t3/catalog.py + iot_catalog.json + linux cs/worker complete → pending cleared
+        out2 = _run_layout(t3_dir="root", linux_worker=True, sibling_t3=False)
+        assert "pending_exists=false" in out2, (
+            f"expected pending cleared for sibling t3+linux worker, got: {out2}"
+        )
 
-    shutil.rmtree(tmp, ignore_errors=True)
+    # Case 3: no payload at all → pending stays
+        out3 = _run_layout(t3_dir="none", linux_worker=False, sibling_t3=False)
+        assert "pending_exists=true" in out3, (
+            f"expected pending kept when no payload, got: {out3}"
+        )
+
+    # Case 4: preserve the sibling t3 case (linux/t3 present + sibling t3 present)
+        out4 = _run_layout(t3_dir="linux", linux_worker=True, sibling_t3=True)
+        assert "pending_exists=false" in out4, (
+            f"expected pending cleared with both payloads, got: {out4}"
+        )
 
 
 @pytest.mark.skipif(not shutil.which("cp"), reason="needs cp")

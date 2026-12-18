@@ -988,23 +988,29 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
             [[ -f "configs/user-overrides.conf" ]]  && cp --remove-destination "configs/user-overrides.conf"  /usr/local/scripts/user-overrides.conf
             # Only clear update.pending if the required payload is present.
             # If payload is missing, keep pending and still apply config.
-            if _required_payload_present "linux" ".."; then
-                rm -f "$_UPD_DIR/update.pending" 2>/dev/null   # scripts already current
+            # Try the complete payload first (linux/ cs/worker + T3 pair).
+            _payload_ok=false
+            if _required_payload_present "linux"; then
+                _payload_ok=true
             fi
-            # Sibling t3/ at repo_root (outside linux/) is not checked by
-            # _required_payload_present "linux" ".." (it looks at linux/t3,
-            # linux, and .. — the ".." is linux's parent which IS repo_root,
-            # but the helper loop is: base_dir/t3 base_dir base_dir/linux where
-            # base_dir="linux" so it checks linux/t3, linux, linux/linux.
-            # A sibling t3/ at repo_root needs an explicit check.
-            _sibling_t3_ok=false
-            if [[ -f "t3/catalog.py" && -f "t3/iot_catalog.json" ]]; then
-                _sibling_t3_ok=true
+            # If complete payload is missing, fall back to the sibling t3
+            # layout at repo_root: t3/catalog.py + iot_catalog.json AND
+            # linux/ cs/worker (cs_supervise.py + rogue_dns_burst_v2.sh).
+            if [[ "$_payload_ok" != true ]]; then
+                _sibling_t3_ok=false
+                if [[ -f "t3/catalog.py" && -f "t3/iot_catalog.json" ]]; then
+                    _sibling_t3_ok=true
+                fi
+                if [[ "$_sibling_t3_ok" == true && \
+                      -f "linux/cs_supervise.py" && \
+                      -f "linux/rogue_dns_burst_v2.sh" ]]; then
+                    _payload_ok=true
+                fi
             fi
-            # If sibling t3 is missing, keep update.pending so the next cycle
-            # retries and can pick up the payload from a fresh clone.
-            if [[ "$_sibling_t3_ok" != true ]]; then
-                echo "WARNING: sibling t3/ payload missing — keeping update.pending" | tee -a "$debug" "$log"
+            if [[ "$_payload_ok" == true ]]; then
+                rm -f "$_UPD_DIR/update.pending" 2>/dev/null
+            else
+                echo "WARNING: required payload missing — keeping update.pending" | tee -a "$debug" "$log"
                 touch "$_UPD_DIR/update.pending" 2>/dev/null || true
             fi
             source_found=true
