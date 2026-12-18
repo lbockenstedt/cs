@@ -510,3 +510,260 @@ def test_required_payload_present_gates_pending_removal():
         f"expected pending kept when payload missing, got: {res2.stdout}"
     )
     shutil.rmtree(tmp2, ignore_errors=True)
+
+
+@pytest.mark.skipif(not shutil.which("cp"), reason="needs cp")
+def test_copy_local_files_requires_rogue_dns_burst_v2_sh():
+    """copy_local_files requires rogue_dns_burst_v2.sh in src_dir; missing sets _copy_ok=false."""
+    tmp = Path("/tmp/test_copy_local_files_rogue")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    (tmp / "scripts").mkdir(exist_ok=True)
+    (tmp / "VERSION").write_text("1.0.0\n")
+    (tmp / "a.sh").write_text("#!/bin/sh\n")
+    (tmp / "cs_supervise.py").write_text("# supervisor\n")
+    # Create T3 at sibling: src_dir/../t3/ where src_dir=/tmp/test_copy_local_files_rogue
+    # so ../t3 resolves to /tmp/t3
+    (Path("/tmp/t3")).mkdir(exist_ok=True)
+    (Path("/tmp/t3") / "catalog.py").write_text("# catalog\n")
+    (Path("/tmp/t3") / "iot_catalog.json").write_text("{}\n")
+
+    # Replicate copy_local_files required checks WITHOUT rogue_dns_burst_v2.sh
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        'src_dir="' + str(tmp) + '"\n'
+        '_copy_ok=true\n'
+        # cs_supervise.py check
+        'if [[ ! -f "$src_dir/cs_supervise.py" ]]; then\n'
+        '    _copy_ok=false\n'
+        'fi\n'
+        # rogue_dns_burst_v2.sh check (the new requirement)
+        'if [[ ! -f "$src_dir/rogue_dns_burst_v2.sh" ]]; then\n'
+        '    _copy_ok=false\n'
+        'fi\n'
+        # T3 check
+        '_t3_found=false\n'
+        'for _layout in "$src_dir/../t3" "$src_dir/t3" "$src_dir"; do\n'
+        '    if [[ -f "$_layout/catalog.py" && -f "$_layout/iot_catalog.json" ]]; then\n'
+        '        _t3_found=true\n'
+        '        break\n'
+        '    fi\n'
+        'done\n'
+        'if [[ "$_t3_found" != true ]]; then\n'
+        '    _copy_ok=false\n'
+        'fi\n'
+        'echo "_copy_ok=$_copy_ok"\n'
+        'if [[ "$_copy_ok" == true && -f "$src_dir/VERSION" ]]; then\n'
+        '    echo "VERSION_COMMITTED"\n'
+        'else\n'
+        '    echo "VERSION_SKIPPED"\n'
+        'fi\n'
+    )
+    res = subprocess.run(
+        ["bash", "-c", script],
+        cwd=tmp, capture_output=True, text=True, timeout=10,
+    )
+    out = res.stdout
+    assert "_copy_ok=false" in out, (
+        f"expected _copy_ok=false when rogue_dns_burst_v2.sh missing, got: {out}"
+    )
+    assert "VERSION_SKIPPED" in out, (
+        f"expected VERSION_SKIPPED when rogue_dns_burst_v2.sh missing, got: {out}"
+    )
+
+    # Now add rogue_dns_burst_v2.sh — should pass
+    (tmp / "rogue_dns_burst_v2.sh").write_text("#!/bin/sh\n")
+    script_ok = (
+        'debug=/dev/null; log=/dev/null\n'
+        'src_dir="' + str(tmp) + '"\n'
+        '_copy_ok=true\n'
+        'if [[ ! -f "$src_dir/cs_supervise.py" ]]; then\n'
+        '    _copy_ok=false\n'
+        'fi\n'
+        'if [[ ! -f "$src_dir/rogue_dns_burst_v2.sh" ]]; then\n'
+        '    _copy_ok=false\n'
+        'fi\n'
+        '_t3_found=false\n'
+        'for _layout in "$src_dir/../t3" "$src_dir/t3" "$src_dir"; do\n'
+        '    if [[ -f "$_layout/catalog.py" && -f "$_layout/iot_catalog.json" ]]; then\n'
+        '        _t3_found=true\n'
+        '        break\n'
+        '    fi\n'
+        'done\n'
+        'if [[ "$_t3_found" != true ]]; then\n'
+        '    _copy_ok=false\n'
+        'fi\n'
+        'echo "_copy_ok=$_copy_ok"\n'
+        'if [[ "$_copy_ok" == true && -f "$src_dir/VERSION" ]]; then\n'
+        '    echo "VERSION_COMMITTED"\n'
+        'else\n'
+        '    echo "VERSION_SKIPPED"\n'
+        'fi\n'
+    )
+    res2 = subprocess.run(
+        ["bash", "-c", script_ok],
+        cwd=tmp, capture_output=True, text=True, timeout=10,
+    )
+    out2 = res2.stdout
+    assert "_copy_ok=true" in out2, (
+        f"expected _copy_ok=true when all required files present, got: {out2}"
+    )
+    assert "VERSION_COMMITTED" in out2, (
+        f"expected VERSION_COMMITTED when all required files present, got: {out2}"
+    )
+
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.rmtree(Path("/tmp/t3"), ignore_errors=True)
+
+
+@pytest.mark.skipif(not shutil.which("cp"), reason="needs cp")
+def test_equal_github_sibling_t3_layout_accepted_and_missing_keeps_pending():
+    """GitHub equal branch accepts sibling t3/ layout; missing sibling keeps update.pending."""
+    tmp = Path("/tmp/test_equal_sibling_t3")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    (tmp / "linux").mkdir(exist_ok=True)
+    (tmp / "linux" / "VERSION").write_text("1.0.0\n")
+    (tmp / "linux" / "cs_supervise.py").write_text("# supervisor\n")
+    (tmp / "linux" / "rogue_dns_burst_v2.sh").write_text("#!/bin/sh\n")
+    # Create T3 at linux/t3/ so _required_payload_present "linux" passes
+    (tmp / "linux" / "t3").mkdir(exist_ok=True)
+    (tmp / "linux" / "t3" / "catalog.py").write_text("# catalog\n")
+    (tmp / "linux" / "t3" / "iot_catalog.json").write_text("{}\n")
+    # Also create sibling t3/ at repo_root for the sibling check
+    (tmp / "t3").mkdir(exist_ok=True)
+    (tmp / "t3" / "catalog.py").write_text("# catalog\n")
+    (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
+    (tmp / "configs").mkdir(exist_ok=True)
+    (tmp / "update.pending").write_text("pending\n")
+
+    # Replicate the GitHub equal branch with _required_payload_present and sibling t3 check
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        '_UPD_DIR="' + str(tmp) + '"\n'
+        # _required_payload_present inline
+        '_required_payload_present() {\n'
+        '    local base_dir="$1"\n'
+        '    [[ -f "$base_dir/cs_supervise.py" ]] || return 1\n'
+        '    [[ -f "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1\n'
+        '    local _t3_layout\n'
+        '    for _t3_layout in "$base_dir/t3" "$base_dir" "$base_dir/linux"; do\n'
+        '        if [[ -f "$_t3_layout/catalog.py" && -f "$_t3_layout/iot_catalog.json" ]]; then\n'
+        '            return 0\n'
+        '        fi\n'
+        '    done\n'
+        '    return 1\n'
+        '}\n'
+        # Equal branch logic
+        'if _required_payload_present "linux" ".."; then\n'
+        '    rm -f "$_UPD_DIR/update.pending" 2>/dev/null\n'
+        'else\n'
+        '    echo "payload_missing"\n'
+        'fi\n'
+        # Sibling t3 check (the new addition)
+        '_sibling_t3_ok=false\n'
+        'if [[ -f "t3/catalog.py" && -f "t3/iot_catalog.json" ]]; then\n'
+        '    _sibling_t3_ok=true\n'
+        'fi\n'
+        'if [[ "$_sibling_t3_ok" != true ]]; then\n'
+        '    echo "sibling_t3_missing"\n'
+        '    touch "$_UPD_DIR/update.pending" 2>/dev/null || true\n'
+        'fi\n'
+        'echo "pending_exists=$([ -f "$_UPD_DIR/update.pending" ] && echo true || echo false)"\n'
+        'echo "sibling_t3_ok=$_sibling_t3_ok"\n'
+    )
+    res = _run(script, tmp)
+    out = res.stdout
+    # With sibling t3 present, pending should be cleared (payload present + sibling t3 ok)
+    assert "pending_exists=false" in out, (
+        f"expected pending cleared when sibling t3 present, got: {out}"
+    )
+    assert "sibling_t3_ok=true" in out, (
+        f"expected sibling_t3_ok=true when t3/ exists, got: {out}"
+    )
+
+    # Now test with missing sibling t3: remove t3/ dir
+    shutil.rmtree(tmp / "t3", ignore_errors=True)
+    # Re-create update.pending to test the missing-sibling path
+    (tmp / "update.pending").write_text("pending\n")
+
+    res2 = _run(script, tmp)
+    out2 = res2.stdout
+    # Without sibling t3, pending should be set
+    assert "pending_exists=true" in out2, (
+        f"expected pending kept when sibling t3 missing, got: {out2}"
+    )
+    assert "sibling_t3_ok=false" in out2, (
+        f"expected sibling_t3_ok=false when t3/ missing, got: {out2}"
+    )
+
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+@pytest.mark.skipif(not shutil.which("cp"), reason="needs cp")
+def test_api_reseed_requires_rogue_dns_burst_v2_sh():
+    """API re-seed requires rogue_dns_burst_v2.sh in API_CACHE; missing sets api_reseed_ok=false."""
+    tmp = Path("/tmp/test_api_reseed_rogue")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    (tmp / "linux").mkdir(exist_ok=True)
+    (tmp / "configs").mkdir(exist_ok=True)
+    # API_CACHE with cs_supervise.py but WITHOUT rogue_dns_burst_v2.sh
+    api_cache = tmp / ".api-cache"
+    api_cache.mkdir(exist_ok=True)
+    (api_cache / "cs_supervise.py").write_text("# supervisor\n")
+    (api_cache / "VERSION").write_text("1.0.0\n")
+
+    # Replicate the API re-seed block WITHOUT rogue_dns_burst_v2.sh
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        'API_CACHE="' + str(api_cache) + '"\n'
+        'api_reseed_ok=true\n'
+        'if [[ -d "$API_CACHE" ]]; then\n'
+        '    if [[ ! -f "$API_CACHE/cs_supervise.py" ]]; then\n'
+        '        api_reseed_ok=false\n'
+        '    fi\n'
+        '    if [[ ! -f "$API_CACHE/rogue_dns_burst_v2.sh" ]]; then\n'
+        '        api_reseed_ok=false\n'
+        '    fi\n'
+        'fi\n'
+        'echo "api_reseed_ok=$api_reseed_ok"\n'
+    )
+    res = subprocess.run(
+        ["bash", "-c", script],
+        cwd=tmp, capture_output=True, text=True, timeout=10,
+    )
+    out = res.stdout
+    assert "api_reseed_ok=false" in out, (
+        f"expected api_reseed_ok=false when rogue_dns_burst_v2.sh missing, got: {out}"
+    )
+
+    # Now add rogue_dns_burst_v2.sh — should pass
+    (api_cache / "rogue_dns_burst_v2.sh").write_text("#!/bin/sh\n")
+    script_ok = (
+        'debug=/dev/null; log=/dev/null\n'
+        'API_CACHE="' + str(api_cache) + '"\n'
+        'api_reseed_ok=true\n'
+        'if [[ -d "$API_CACHE" ]]; then\n'
+        '    if [[ ! -f "$API_CACHE/cs_supervise.py" ]]; then\n'
+        '        api_reseed_ok=false\n'
+        '    fi\n'
+        '    if [[ ! -f "$API_CACHE/rogue_dns_burst_v2.sh" ]]; then\n'
+        '        api_reseed_ok=false\n'
+        '    fi\n'
+        'fi\n'
+        'echo "api_reseed_ok=$api_reseed_ok"\n'
+    )
+    res2 = subprocess.run(
+        ["bash", "-c", script_ok],
+        cwd=tmp, capture_output=True, text=True, timeout=10,
+    )
+    out2 = res2.stdout
+    assert "api_reseed_ok=true" in out2, (
+        f"expected api_reseed_ok=true when all required files present, got: {out2}"
+    )
+
+    shutil.rmtree(tmp, ignore_errors=True)

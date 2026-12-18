@@ -421,6 +421,11 @@ copy_local_files() {
         echo "ERROR: cs_supervise.py missing from src_dir — aborting VERSION commit" | tee -a "$debug" "$log"
         _copy_ok=false
     fi
+    # Required: rogue_dns_burst_v2.sh must be present in src_dir.
+    if [[ ! -f "$src_dir/rogue_dns_burst_v2.sh" ]]; then
+        echo "ERROR: rogue_dns_burst_v2.sh missing from src_dir — aborting VERSION commit" | tee -a "$debug" "$log"
+        _copy_ok=false
+    fi
     # T3 IoT-fleet data: catalog.py + iot_catalog.json are required for IoT.
     # Accept three sibling/root layouts (one must be complete):
     #   $src_dir/../t3/catalog.py + $src_dir/../t3/iot_catalog.json
@@ -920,6 +925,11 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                 echo "ERROR: API_CACHE/cs_supervise.py missing — re-seed fails" | tee -a "$debug" "$log"
                 api_reseed_ok=false
             fi
+            # Required: rogue_dns_burst_v2.sh must be present in API_CACHE.
+            if [[ ! -f "$API_CACHE/rogue_dns_burst_v2.sh" ]]; then
+                echo "ERROR: API_CACHE/rogue_dns_burst_v2.sh missing — re-seed fails" | tee -a "$debug" "$log"
+                api_reseed_ok=false
+            fi
             # T3 payload: check API_CACHE/t3/ or API_CACHE root for catalog files.
             _t3_ok=false
             if [[ -f "$API_CACHE/t3/catalog.py" && -f "$API_CACHE/t3/iot_catalog.json" ]]; then
@@ -980,6 +990,22 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
             # If payload is missing, keep pending and still apply config.
             if _required_payload_present "linux" ".."; then
                 rm -f "$_UPD_DIR/update.pending" 2>/dev/null   # scripts already current
+            fi
+            # Sibling t3/ at repo_root (outside linux/) is not checked by
+            # _required_payload_present "linux" ".." (it looks at linux/t3,
+            # linux, and .. — the ".." is linux's parent which IS repo_root,
+            # but the helper loop is: base_dir/t3 base_dir base_dir/linux where
+            # base_dir="linux" so it checks linux/t3, linux, linux/linux.
+            # A sibling t3/ at repo_root needs an explicit check.
+            _sibling_t3_ok=false
+            if [[ -f "t3/catalog.py" && -f "t3/iot_catalog.json" ]]; then
+                _sibling_t3_ok=true
+            fi
+            # If sibling t3 is missing, keep update.pending so the next cycle
+            # retries and can pick up the payload from a fresh clone.
+            if [[ "$_sibling_t3_ok" != true ]]; then
+                echo "WARNING: sibling t3/ payload missing — keeping update.pending" | tee -a "$debug" "$log"
+                touch "$_UPD_DIR/update.pending" 2>/dev/null || true
             fi
             source_found=true
         elif ! _burst_gate_begin; then
