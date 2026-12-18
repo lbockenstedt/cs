@@ -6,6 +6,7 @@ used each name from the served script list or manifest as a local path, so a
 name with ``/``, ``\\`` or ``..`` wrote or hashed outside the scripts folder.
 """
 
+import os
 import re
 import shutil
 import subprocess
@@ -414,6 +415,7 @@ def test_required_payload_present_complete():
     # Create all required files.
     (tmp / "cs_supervise.py").write_text("# supervisor\n")
     (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    os.chmod(tmp / "rogue_dns_burst_v2.sh", 0o755)
     (tmp / "catalog.py").write_text("# catalog\n")
     (tmp / "iot_catalog.json").write_text("{}\n")
     src = _fn("_required_payload_present")
@@ -442,6 +444,7 @@ def test_required_payload_present_t3_variants():
         tmp.mkdir(exist_ok=True)
         (tmp / "cs_supervise.py").write_text("# supervisor\n")
         (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+        os.chmod(tmp / "rogue_dns_burst_v2.sh", 0o755)
         layout_setup(tmp)
         (tmp / "catalog.py").write_text("# catalog\n")
         (tmp / "iot_catalog.json").write_text("{}\n")
@@ -467,6 +470,7 @@ def test_required_payload_present_gates_pending_removal():
     tmp.mkdir(exist_ok=True)
     (tmp / "cs_supervise.py").write_text("# supervisor\n")
     (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    os.chmod(tmp / "rogue_dns_burst_v2.sh", 0o755)
     (tmp / "t3").mkdir(exist_ok=True)
     (tmp / "t3" / "catalog.py").write_text("# catalog\n")
     (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
@@ -512,6 +516,145 @@ def test_required_payload_present_gates_pending_removal():
         f"expected pending kept when payload missing, got: {res2.stdout}"
     )
     shutil.rmtree(tmp2, ignore_errors=True)
+
+
+def test_required_payload_present_rejects_empty_and_unexecutable():
+    """_required_payload_present returns 1 for empty cs_supervise.py, empty worker, no-exec worker, missing T3; returns 0 for valid pair with exec worker."""
+    # --- helper returns 1: empty cs_supervise.py ---
+    tmp = Path("/tmp/test_required_payload_present_reject_empty_supervise")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    (tmp / "cs_supervise.py").write_text("")
+    (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    (tmp / "t3").mkdir(exist_ok=True)
+    (tmp / "t3" / "catalog.py").write_text("# catalog\n")
+    (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
+    src = _fn("_required_payload_present")
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        + src +
+        '_required_payload_present "' + str(tmp) + '"\n'
+        'echo "rc=$?"\n'
+    )
+    res = _run(script, tmp)
+    assert "rc=1" in res.stdout, (
+        f"expected rc=1 for empty cs_supervise.py, got: {res.stdout}"
+    )
+    shutil.rmtree(tmp, ignore_errors=True)
+
+    # --- helper returns 1: empty rogue_dns_burst_v2.sh ---
+    tmp = Path("/tmp/test_required_payload_present_reject_empty_worker")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    (tmp / "cs_supervise.py").write_text("# supervisor\n")
+    (tmp / "rogue_dns_burst_v2.sh").write_text("")
+    (tmp / "t3").mkdir(exist_ok=True)
+    (tmp / "t3" / "catalog.py").write_text("# catalog\n")
+    (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        + src +
+        '_required_payload_present "' + str(tmp) + '"\n'
+        'echo "rc=$?"\n'
+    )
+    res = _run(script, tmp)
+    assert "rc=1" in res.stdout, (
+        f"expected rc=1 for empty rogue_dns_burst_v2.sh, got: {res.stdout}"
+    )
+    shutil.rmtree(tmp, ignore_errors=True)
+
+    # --- helper returns 1: no-exec worker ---
+    tmp = Path("/tmp/test_required_payload_present_reject_noexec")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    (tmp / "cs_supervise.py").write_text("# supervisor\n")
+    (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    import os
+    os.chmod(tmp / "rogue_dns_burst_v2.sh", 0o644)
+    (tmp / "t3").mkdir(exist_ok=True)
+    (tmp / "t3" / "catalog.py").write_text("# catalog\n")
+    (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        + src +
+        '_required_payload_present "' + str(tmp) + '"\n'
+        'echo "rc=$?"\n'
+    )
+    res = _run(script, tmp)
+    assert "rc=1" in res.stdout, (
+        f"expected rc=1 for no-exec rogue_dns_burst_v2.sh, got: {res.stdout}"
+    )
+    shutil.rmtree(tmp, ignore_errors=True)
+
+    # --- helper returns 1: missing T3 pair ---
+    tmp = Path("/tmp/test_required_payload_present_reject_no_t3")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    (tmp / "cs_supervise.py").write_text("# supervisor\n")
+    (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    os.chmod(tmp / "rogue_dns_burst_v2.sh", 0o755)
+    # No T3 layout at all
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        + src +
+        '_required_payload_present "' + str(tmp) + '"\n'
+        'echo "rc=$?"\n'
+    )
+    res = _run(script, tmp)
+    assert "rc=1" in res.stdout, (
+        f"expected rc=1 for missing T3 pair, got: {res.stdout}"
+    )
+    shutil.rmtree(tmp, ignore_errors=True)
+
+    # --- helper returns 0: valid pair with exec worker ---
+    tmp = Path("/tmp/test_required_payload_present_valid_exec")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    (tmp / "cs_supervise.py").write_text("# supervisor\n")
+    (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    os.chmod(tmp / "rogue_dns_burst_v2.sh", 0o755)
+    (tmp / "linux").mkdir(exist_ok=True)
+    (tmp / "linux" / "catalog.py").write_text("# catalog\n")
+    (tmp / "linux" / "iot_catalog.json").write_text("{}\n")
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        + src +
+        '_required_payload_present "' + str(tmp) + '"\n'
+        'echo "rc=$?"\n'
+    )
+    res = _run(script, tmp)
+    assert "rc=0" in res.stdout, (
+        f"expected rc=0 for valid pair with exec worker, got: {res.stdout}"
+    )
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_source_ordering_live_gate_before_rm():
+    """In update.sh source, _required_payload_present call appears before rm update.pending in the live gate block."""
+    src = UPDATE_SH
+    # Find the live gate call (not the comment):
+    # if _required_payload_present /usr/local/scripts; then
+    m = re.search(
+        r'if _required_payload_present\s+/usr/local/scripts;\s*then',
+        src,
+    )
+    assert m, "live gate _required_payload_present call not found in update.sh"
+    # The rm update.pending should be within the next ~500 chars
+    block = src[m.end():m.end() + 500]
+    assert "rm -f" in block, (
+        "rm update.pending not found after _required_payload_present /usr/local/scripts"
+    )
+    live_idx = m.start()
+    # Find the rm within the live gate block (not the first rm in the file)
+    rm_idx = m.end() + block.index("rm -f")
+    assert live_idx < rm_idx, (
+        "_required_payload_present /usr/local/scripts must appear before rm update.pending"
+    )
 
 
 @pytest.mark.skipif(not shutil.which("cp"), reason="needs cp")
@@ -955,10 +1098,14 @@ def test_cs_supervise_children_uses_ppid_and_session_fields():
     assert fields[0] in ("S", "R", "D", "T", "t", "X", "x", "Z", "K", "P", "I"), (
         "fields[0] should be a state letter, got %r" % fields[0]
     )
-    # fields[1] is ppid (parent PID) — must be a valid PID
-    assert int(fields[1]) > 0, "fields[1] (ppid) must be > 0"
-    # fields[3] is session — must be a valid PID (0 for init)
-    assert int(fields[3]) >= 0, "fields[3] (session) must be >= 0"
+    # fields[1] is ppid — must match our parent PID
+    assert int(fields[1]) == os.getppid(), (
+        "fields[1] (ppid) must equal os.getppid(), got %d" % int(fields[1])
+    )
+    # fields[3] is session — must match our session ID
+    assert int(fields[3]) == os.getsid(0), (
+        "fields[3] (session) must equal os.getsid(0), got %d" % int(fields[3])
+    )
     # fields[19] is starttime — must be parseable
     int(fields[19])  # raises if not a number
 
