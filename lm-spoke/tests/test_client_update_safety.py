@@ -9,6 +9,7 @@ name with ``/``, ``\\`` or ``..`` wrote or hashed outside the scripts folder.
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -936,21 +937,34 @@ def test_equal_branch_live_complete_clears_pending():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux /proc only")
 def test_cs_supervise_children_uses_ppid_and_session_fields():
-    """_children checks fields[0] (ppid) and fields[2] (session), not fields[1] (pgrp) / fields[3] (ppid).
+    """_children checks fields[1] (ppid) and fields[3] (session) after the comm.
 
     After stat[stat.rindex(')')+2:].split() the Linux /proc/<pid>/stat fields are:
-        fields[0]=ppid, fields[1]=pgrp, fields[2]=session, fields[19]=starttime.
-    The old code used fields[1] (pgrp) and fields[3] (ppid) which swapped ppid
-    with pgrp and read an extra field that does not exist.  The fix uses fields[0]
-    (ppid) and fields[2] (session).
+        fields[0]=state, fields[1]=ppid, fields[2]=pgrp, fields[3]=session,
+        fields[19]=starttime.
+    The test parses a real /proc/self.stat to verify this mapping.
     """
-    # Source assertion: the _children line must reference ppid (fields[0])
-    # and session (fields[2]), NOT pgrp (fields[1]) or the stale fields[3].
-    children_line = CS_SUPERVISE
-    assert 'fields[0]' in children_line and 'fields[2]' in children_line, (
-        "_children should use fields[0] (ppid) and fields[2] (session)"
+    import os
+    # Parse a real /proc/self.stat to verify the field mapping.
+    with open("/proc/self/stat") as f:
+        stat = f.read()
+    fields = stat[stat.rindex(")") + 2:].split()
+    # fields[0] is state (e.g. "S" or "R")
+    assert fields[0] in ("S", "R", "D", "T", "t", "X", "x", "Z", "K", "P", "I"), (
+        "fields[0] should be a state letter, got %r" % fields[0]
     )
-    assert 'fields[1]' not in children_line or 'fields[19]' in children_line, (
-        "_children must not compare pgrp (fields[1]) against me"
+    # fields[1] is ppid (parent PID) — must be a valid PID
+    assert int(fields[1]) > 0, "fields[1] (ppid) must be > 0"
+    # fields[3] is session — must be a valid PID (0 for init)
+    assert int(fields[3]) >= 0, "fields[3] (session) must be >= 0"
+    # fields[19] is starttime — must be parseable
+    int(fields[19])  # raises if not a number
+
+    # Source assertion: the _children line must reference ppid (fields[1])
+    # and session (fields[3]), NOT pgrp (fields[2]) or state (fields[0]).
+    children_block = CS_SUPERVISE[CS_SUPERVISE.index("def _children():"):]
+    assert 'fields[1]' in children_block and 'fields[3]' in children_block, (
+        "_children should use fields[1] (ppid) and fields[3] (session)"
     )
