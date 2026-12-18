@@ -97,6 +97,7 @@ def _children():
     me = os.getpid()
     found = set()
     if sys.platform.startswith("linux"):
+        # Linux: enumerate /proc entries; unreadable proc tables fail closed at the caller.
         try:
             names = os.listdir("/proc")
         except OSError:
@@ -105,6 +106,7 @@ def _children():
             if not name.isdigit() or int(name) == me:
                 continue
             try:
+                # Parse post-comm fields: [1] is PPID, [3] is session.
                 with open("/proc/%s/stat" % name) as f:
                     stat = f.read()
                 fields = stat[stat.rindex(")") + 2:].split()

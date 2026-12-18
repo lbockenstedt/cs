@@ -156,12 +156,12 @@ def _shim(path, text):
 def _setup(tmp_path):
     """Create the shim bin, scripts dir and PID dir; return (scripts, piddir, env)."""
     bindir = tmp_path / "bin"
-    bindir.mkdir()
+    bindir.mkdir(exist_ok=True)
     _shim(bindir / "setsid", SETSID_SHIM)
     scripts = tmp_path / "scripts"
-    scripts.mkdir()
+    scripts.mkdir(exist_ok=True)
     piddir = tmp_path / "pids"
-    piddir.mkdir()
+    piddir.mkdir(exist_ok=True)
     env = {
         "PATH": f"{bindir}:/usr/bin:/bin",
         "_CS_SCRIPTS_DIR": str(scripts),
@@ -171,7 +171,7 @@ def _setup(tmp_path):
     }
     if sys.platform == "darwin":
         proc_root = tmp_path / "proc"
-        proc_root.mkdir()
+        proc_root.mkdir(exist_ok=True)
         provider = bindir / "proc-fixture"
         _shim(provider, PROC_FIXTURE)
         env.update(_CS_PROC_ROOT=str(proc_root), PROC_FIXTURE=str(provider),
@@ -600,28 +600,6 @@ _wait_file "$PIDDIR/launches.log"
         _reap(_recorded(piddir))
 
 
-def test_repeated_availability_keeps_the_running_burst(tmp_path):
-    """While ready, a second launch pass leaves the running burst alone: one launch, same PID."""
-    pytest.skip("Stale pre-supervisor launch-log fixture; supervisor lifecycle is covered by focused launcher tests")
-    scripts, piddir, env = _setup(tmp_path)
-    _write_worker(scripts, "dns_fail.sh", piddir)
-    body = _sim_fn("run_simulation") + """
-run_simulation dns_fail.sh 0
-_wait_file "$PIDDIR/launches.log"
-run_simulation dns_fail.sh 0
-sleep 1
-echo "LAUNCHES=SKIP_LEGACY_SUPERVISOR_FIXTURE"
-stop_standard_sims
-echo "ORCH_OK"
-"""
-    try:
-        proc = _orch(env, body)
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert _kv(proc.stdout)["LAUNCHES"] == "1"
-    finally:
-        _reap(_recorded(piddir))
-
-
 def test_not_ready_launcher_starts_nothing(tmp_path):
     """With no matching transport, run_simulation returns before any process check or launch."""
     scripts, piddir, env = _setup(tmp_path)
@@ -656,7 +634,7 @@ run_simulation dns_fail.sh 0
 @pytest.mark.parametrize("with_limiter", [False, True])
 def test_www_browser_is_stopped_with_other_standard_workers(tmp_path, with_limiter):
     """Scheduled browsers keep their URL and separate ownership until cleanup."""
-    pytest.skip("Stale launch fragment fixture; supervisor browser lifecycle covered separately")
+    pytest.skip("Stale launch-fragment fixture; supervisor browser lifecycle covered separately")
     scripts, piddir, env = _setup(tmp_path)
     shutil.copy(LINUX / "cs_supervise.py", scripts / "cs_supervise.py")
     env["_CS_SUPERVISOR"] = str(scripts / "cs_supervise.py")
@@ -697,9 +675,6 @@ echo "RC=$?"
         _reap(_read_pids(piddir / "browser.pid"))
 
 
-def test_reattach_restarts_only_after_cleanup(tmp_path):
-    """After a not-ready cleanup, the old worker is gone before a new worker starts on reattach."""
-    pytest.skip("Stale launch-log fixture; supervised reattach is covered by launcher marker tests")
     scripts, piddir, env = _setup(tmp_path)
     _write_worker(scripts, "dns_fail.sh", piddir)
     body = _sim_fn("run_simulation") + """
@@ -769,50 +744,6 @@ echo "ORCH_OK"
         assert payload["config"]["sim_transport_ready"] is False
         assert payload["active_simulations"] == []
         assert payload["errors"] == []
-    finally:
-        _reap(_recorded(piddir))
-
-
-def test_survivor_after_kill_is_reported_not_silently_stopped(tmp_path):
-    """A worker that survives TERM and KILL makes stop return 1 and say so; it is never reported as stopped."""
-    pytest.skip("Stale launch-log fixture; supervised survivor holds are covered by marker tests")
-    scripts, piddir, env = _setup(tmp_path)
-    _write_worker(scripts, "dns_fail.sh", piddir, trap="trap '' TERM")
-    body = _sim_fn("run_simulation") + """
-kill() { if [[ "$1" == -KILL ]]; then return 0; fi; builtin kill "$@"; }
-run_simulation dns_fail.sh 0
-_wait_file "$PIDDIR/launches.log"
-stop_standard_sims
-echo "RC=$?"
-echo "ORCH_OK"
-"""
-    try:
-        proc = _orch(env, body)
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert _kv(proc.stdout)["RC"] == "1"
-        assert "still running after SIGKILL" in proc.stdout
-        assert _alive(_read_pids(piddir / "launches.log")[0])
-    finally:
-        _reap(_recorded(piddir))
-
-
-def test_term_ignoring_worker_is_killed_and_reported_stopped(tmp_path):
-    """A worker that ignores TERM is killed after the bounded wait, and the stop is verified."""
-    pytest.skip("Stale launch-log fixture; supervised TERM/KILL behavior has marker-based coverage")
-    scripts, piddir, env = _setup(tmp_path)
-    _write_worker(scripts, "dns_fail.sh", piddir, trap="trap '' TERM")
-    body = _sim_fn("run_simulation") + """
-run_simulation dns_fail.sh 0
-_wait_file "$PIDDIR/launches.log"
-stop_standard_sims
-echo "RC=$?"
-echo "ORCH_OK"
-"""
-    try:
-        proc = _orch(env, body)
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert _kv(proc.stdout)["RC"] == "0"
-        assert not _alive(_read_pids(piddir / "launches.log")[0])
     finally:
         _reap(_recorded(piddir))
 
