@@ -178,6 +178,41 @@ STANDARD_SIM_SCRIPTS="dns_fail.sh dns_latency.sh dhcp_fail.sh collab.sh iperf.sh
 # Directory the standard sim scripts run from. Overridable so tests can use a tree.
 _standard_sim_dir() { printf '%s' "${_CS_SCRIPTS_DIR:-/usr/local/scripts}"; }
 
+# Publish a digest-pinned worker without ever replacing a snapshot another scheduler uses.
+_burst_prepare_snapshot() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import hashlib, os, re, sys, tempfile
+
+source, root, digest = sys.argv[1:]
+if not re.fullmatch(r"[0-9a-f]{64}", digest):
+    sys.exit("invalid burst worker digest")
+directory = os.path.join(root, digest)
+target = os.path.join(directory, "rogue_dns_burst.sh")
+os.makedirs(directory, exist_ok=True)
+if not os.path.exists(target):
+    with open(source, "rb") as f:
+        content = f.read()
+    if hashlib.sha256(content).hexdigest() != digest:
+        sys.exit("burst worker digest mismatch")
+    fd, temporary = tempfile.mkstemp(prefix=".worker-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            pass
+    finally:
+        os.unlink(temporary)
+with open(target, "rb") as f:
+    if hashlib.sha256(f.read()).hexdigest() != digest:
+        sys.exit("burst snapshot digest mismatch")
+print(target)
+PY
+}
+
 # Read one kernel identity record: parent, session, start ticks and process state.
 # The final ") " closes comm even when a process name contains spaces or ")".
 _proc_stat() {
@@ -196,26 +231,35 @@ _proc_stat() {
 # Stable process records: "pid ppid sid start_ticks state args". Bracket cmdline
 # with stat reads so a recycled PID cannot acquire its predecessor's arguments.
 _proc_snapshot() {
-  local root="${_CS_PROC_ROOT:-/proc}" entry pid before after args
+  local root="${_CS_PROC_ROOT:-/proc}" strict="${1:-0}" entry pid before after args
   local parent session started state next_parent next_session next_start next_state
   [[ -d "$root" && -r "$root" && -x "$root" ]] || return 1
   for entry in "$root"/[0-9]*; do
     pid="${entry##*/}"
-    before=$(_proc_stat "$pid") || continue
-    { args=$(tr '\000\r\n' '   ' < "$entry/cmdline"); } 2>/dev/null || continue
-    after=$(_proc_stat "$pid") || continue
+    before=$(_proc_stat "$pid") || { [[ "$strict" == 1 && -d "$entry" ]] && return 1; continue; }
+    { args=$(tr '\000\r\n' '   ' < "$entry/cmdline"); } 2>/dev/null || { [[ "$strict" == 1 && -d "$entry" ]] && return 1; continue; }
+    after=$(_proc_stat "$pid") || { [[ "$strict" == 1 && -d "$entry" ]] && return 1; continue; }
     read -r parent session started state <<< "$before"
     read -r next_parent next_session next_start next_state <<< "$after"
-    [[ "$started" == "$next_start" ]] || continue
+    [[ "$started" == "$next_start" ]] || { [[ "$strict" == 1 ]] && return 1; continue; }
     printf '%s %s %s %s %s %s\n' "$pid" "$next_parent" "$next_session" "$started" "$next_state" "$args"
   done
 }
+
+# Separate capability keeps a new scheduler fail-closed with an older library.
+_proc_snapshot_strict() { _proc_snapshot 1; }
 
 # Print the PIDs of standard sim workers from the snapshot on stdin: a process whose
 # command line is exactly "bash <dir>/<name>" (optionally followed by arguments).
 # $2 limits the match to one basename; empty means every allowlisted script.
 _standard_sim_roots() {
   awk -v dir="$1" -v only="${2:-}" -v allow="$STANDARD_SIM_SCRIPTS" '
+    function simname(name, parts, count) {
+      count = split(name, parts, "/")
+      if (count == 3 && parts[1] == ".burst-snapshots" && length(parts[2]) == 64 &&
+          parts[2] !~ /[^0-9a-f]/ && parts[3] == "rogue_dns_burst.sh") return parts[3]
+      return name
+    }
     BEGIN {
       n = split(allow, names, " ")
       for (i = 1; i <= n; i++) want[names[i]] = 1
@@ -228,7 +272,7 @@ _standard_sim_roots() {
       if (index(args, prefix) != 1) next
       name = substr(args, length(prefix) + 1)
       sub(/ .*/, "", name)
-      if (name in want) print $1
+      if (simname(name) in want) print $1
     }'
 }
 
@@ -241,6 +285,12 @@ _standard_sim_roots() {
 # session survive. Never this shell or its ancestors.
 _standard_sim_closure() {
   awk -v dir="$1" -v self="$$" -v allow="$STANDARD_SIM_SCRIPTS" '
+    function simname(name, parts, count) {
+      count = split(name, parts, "/")
+      if (count == 3 && parts[1] == ".burst-snapshots" && length(parts[2]) == 64 &&
+          parts[2] !~ /[^0-9a-f]/ && parts[3] == "rogue_dns_burst.sh") return parts[3]
+      return name
+    }
     BEGIN {
       n = split(allow, names, " ")
       for (i = 1; i <= n; i++) want[names[i]] = 1
@@ -253,7 +303,7 @@ _standard_sim_closure() {
       kids[$2] = kids[$2] " " pid
       if (index(args, prefix) == 1) {
         name = substr(args, length(prefix) + 1); sub(/ .*/, "", name)
-        if (name in want) root[pid] = 1
+        if (simname(name) in want) root[pid] = 1
       }
     }
     END {
@@ -318,31 +368,757 @@ standard_sim_running() {
 }
 
 # Stop every standard sim worker and its closure, for a not-ready transport or a
-# lost adapter. Sends TERM, waits a few seconds, then KILL, and verifies. Returns 1 and
-# logs the survivors when any are still alive, so the caller can surface it. It never
-# touches T3/iot, updates, the agent or any other path.
+# lost adapter. Sends TERM, waits a few seconds, then KILL, and verifies. Supervised workers
+# are also stopped through their supervisor (TERM forwards TERM to the worker and to every
+# orphan it adopted, USR2 forwards KILL) and count as stopped only once it wrote done, so a
+# descendant that left the worker's session or was re-parented is still covered. Returns 1
+# and logs when a process survives or a supervised launch has not finished (or is held), so
+# the caller can surface it. It never touches apt_update/client_offline (waited for), T3/iot,
+# updates, the agent or any other path.
 stop_standard_sims() {
-  local dir snap pids alive i
+  local dir snap pids alive i limit=3
   dir=$(_standard_sim_dir)
   snap=$(_proc_snapshot) || { echo "standard sims: cannot read the process table" | tee -a "${LOG_FILE:-/dev/null}"; return 1; }
   pids=$(printf '%s\n' "$snap" | _standard_sim_closure "$dir")
-  [[ -z "$pids" ]] && return 0
-  echo "stopping standard sim workers: $pids" | tee -a "${LOG_FILE:-/dev/null}"
+  _marker_scan
+  if [[ -z "$pids" ]] && ! _markers_match "$_MARKER_LIVE" "std burst"; then return 0; fi
+  # A burst worker restores DHCP in its EXIT trap: give it time before any KILL.
+  if [[ -n "$(printf '%s\n' "$snap" | _standard_sim_roots "$dir" rogue_dns_burst.sh)" ]] \
+     || _markers_match "pending running" burst; then
+    limit=${_burst_stop_grace:-60}
+  fi
+  echo "stopping standard sim workers: ${pids:-(supervised only)}" | tee -a "${LOG_FILE:-/dev/null}"
   # Bounded TERM wait, then KILL the survivors, then verify once more.
   _signal_sim_pids -TERM $pids
-  for i in 1 2 3; do
+  for ((i = 0; i < limit; i++)); do
+    _signal_marker_supers -TERM "std burst"
     alive=$(_alive_pids $pids)
-    [[ -z "$alive" ]] && return 0
+    _marker_scan
+    [[ -z "$alive" ]] && ! _markers_match "pending running" "std burst" && break
     sleep 1
   done
-  _signal_sim_pids -KILL $alive
-  sleep 1
-  alive=$(_alive_pids $pids)
+  if [[ -n "$alive" ]] || _markers_match "pending running" "std burst"; then
+    _signal_sim_pids -KILL $alive
+    _signal_marker_supers -USR2 "std burst"
+    for ((i = 0; i < 10; i++)); do
+      sleep 0.5
+      alive=$(_alive_pids $pids)
+      _marker_scan
+      [[ -z "$alive" ]] && ! _markers_match "pending running" "std burst" && break
+    done
+  fi
   if [[ -n "$alive" ]]; then
     echo "standard sims still running after SIGKILL: $alive" | tee -a "${LOG_FILE:-/dev/null}"
     return 1
   fi
+  if _markers_match "$_MARKER_LIVE" "std burst"; then
+    echo "standard sims: a supervised worker has not reported all its processes finished (or is held)" | tee -a "${LOG_FILE:-/dev/null}"
+    return 1
+  fi
   return 0
+}
+
+# --- rogue_dns_burst update/launch exclusion ------------------------------------------
+# One cross-process lock ($dir/.scripts.lock) serialises: scheduler arm/reserve/launch,
+# restore-marker reclaim, and every updater copy phase. It is an flock on fd 9 (python,
+# so no util-linux dependency); every child started while it is held must use 9>&-.
+# Limits (not provable here): an updater or scheduler from before this protocol cannot
+# take the lock; an in-flight NetworkManager/D-Bus request is not cancelled by process or
+# session emptiness, so nothing below relies on that proof.
+_cs_lock_file() { printf '%s/.scripts.lock' "$(_standard_sim_dir)"; }
+_CS_LOCK_DEPTH=0
+# Open lock file $1 on fd 9 and take its flock within $2 seconds: 0 = held, 1 = busy (timed
+# out), 2 = unusable (cannot create/open, a symlink or non-regular file, the fd is not the
+# inode at the path, or flock itself errors). The lock is shared across accounts (the root
+# agent runs update.sh; the scheduler runs as the sim user), so it is created once at 0644
+# regardless of umask (O_EXCL: concurrent creators all end up on one inode) and opened for
+# append when writable, read-only otherwise (a local-filesystem flock needs no write access).
+# An existing lock is never replaced, unlinked or chmodded.
+# TWIN: update.sh _burst_gate_lock_take has the identical body; change both.
+_cs_lock_take() {
+  local lock=$1 rc
+  [[ -L $lock ]] && return 2
+  if [[ ! -e $lock ]]; then
+    python3 - "$lock" <<'PY' || return 2
+import os, sys
+os.umask(0o022)
+try:
+    os.close(os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644))
+except FileExistsError:
+    pass  # another process created it first; use that inode
+except OSError:
+    sys.exit(1)
+PY
+  fi
+  if [[ -w $lock ]]; then
+    { exec 9>>"$lock"; } 2>/dev/null || return 2
+  else
+    { exec 9<"$lock"; } 2>/dev/null || return 2
+  fi
+  python3 - "$lock" "${2:-30}" <<'PY'
+import fcntl, os, stat, sys, time
+path, end = sys.argv[1], time.time() + float(sys.argv[2])
+def same():
+    try:
+        fd, at = os.fstat(9), os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(fd.st_mode) and (fd.st_dev, fd.st_ino) == (at.st_dev, at.st_ino)
+if not same():
+    sys.exit(2)
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.time() >= end:
+            sys.exit(1)
+        time.sleep(0.1)
+    except OSError:
+        sys.exit(2)
+sys.exit(0 if same() else 2)  # the path must still name the inode now locked
+PY
+  rc=$?
+  (( rc == 0 )) || { exec 9>&-; } 2>/dev/null
+  return $rc
+}
+# Acquire (re-entrant in this shell) within $1 seconds. Returns 1 on any failure.
+_cs_lock_acquire() {
+  if (( _CS_LOCK_DEPTH > 0 )); then _CS_LOCK_DEPTH=$((_CS_LOCK_DEPTH + 1)); return 0; fi
+  _cs_lock_take "$(_cs_lock_file)" "${1:-30}" || return 1
+  _CS_LOCK_DEPTH=1
+}
+_cs_lock_release() {
+  (( _CS_LOCK_DEPTH > 0 )) || return 0
+  _CS_LOCK_DEPTH=$((_CS_LOCK_DEPTH - 1))
+  (( _CS_LOCK_DEPTH == 0 )) && { exec 9>&-; } 2>/dev/null
+  return 0
+}
+
+# Kernel boot identity; empty when unreadable.
+_boot_id() { { tr -d '[:space:]' < "${_CS_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"; } 2>/dev/null; }
+
+# Print none, dhcp, static or invalid for a sim state file (strict JSON, same rule as the workers).
+_sim_state_phase() {
+ [[ -e "$1" ]] || { echo none; return; }
+ python3 - "$1" 2>/dev/null <<'PY' || echo invalid
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        s = json.load(f)
+    ok = isinstance(s, dict) and s.get('phase') in ('dhcp', 'static') and type(s.get('start')) is int and s['start'] >= 0
+except (OSError, ValueError, RecursionError):
+    ok = False
+print(s['phase'] if ok else 'invalid')
+PY
+}
+
+# update.pending: a deferred script replacement. While it exists no new burst arms.
+_update_pending_file() { printf '%s/update.pending' "$(_standard_sim_dir)"; }
+_update_pending_held() { [[ -e "$(_update_pending_file)" || -L "$(_update_pending_file)" ]]; }
+_update_pending_set() { { date +%s > "$(_update_pending_file)"; } 2>/dev/null; }
+_update_pending_clear() { rm -f "$(_update_pending_file)" 2>/dev/null; ! _update_pending_held; }
+
+# 0 = scripts may be replaced now (caller holds the lock). Anything else defers the copy:
+# a burst not in a verified DHCP-and-idle state, a reservation, a restore marker, a live
+# burst worker (legacy or v2), an unreadable process table, or a burst/restore/check launch
+# marker not yet done (held or unreadable included; a marker of unknown kind counts). A held
+# standard/apt/offline launch does not defer the copy (scripts are replaced by new inodes).
+_burst_update_gate() {
+  local dir
+  dir=$(_standard_sim_dir)
+  [[ -e "$dir/rogue_dns_burst.launch" || -e "$dir/rogue_restore.intent" ]] && return 1
+  case "$(_sim_state_phase "$dir/rogue_dns_burst.state")" in none|dhcp) ;; *) return 1 ;; esac
+  standard_sim_running rogue_dns_burst.sh && return 1
+  # A burst, restore or check launch still in flight, or any held/unreadable marker.
+  declare -F _marker_scan >/dev/null || return 1
+  _marker_scan
+  _markers_match "$_MARKER_LIVE" "burst restore check" && return 1
+  return 0
+}
+
+# 0 when a process that may run pre-protocol update/scheduler code exists, or when that
+# cannot be excluded. Hosts are bash/sh running update.sh, startup.sh or simulation.sh
+# (this shell excluded: it is the only process executing the code it sourced, and an
+# exec into new code discards the old image). A host started at or before the installed
+# update.sh mtime (+2s) is treated as possibly old. Conservative: it may also match an
+# exec'd-into-new-code peer; that only delays arming.
+_updater_hosts_maybe_legacy() {
+  local root="${_CS_PROC_ROOT:-/proc}" snap btime clk mtime pid ppid sid ticks state args started
+  local -a w
+  snap=$(_proc_snapshot_strict) && [[ -n "$snap" ]] || return 0
+  btime=$(awk '$1=="btime"{print $2}' "$root/stat" 2>/dev/null)
+  [[ "$btime" =~ ^[0-9]+$ ]] || return 0
+  clk=$(getconf CLK_TCK 2>/dev/null)
+  [[ "$clk" =~ ^[1-9][0-9]*$ ]] || return 0
+  mtime=$(python3 -c 'import os,sys;print(int(os.stat(sys.argv[1]).st_mtime))' "$(_standard_sim_dir)/update.sh" 2>/dev/null) || return 0
+  [[ "$mtime" =~ ^[0-9]+$ ]] || return 0
+  while read -r pid ppid sid ticks state args; do
+    [[ "$pid" == "$$" ]] && continue
+    read -r -a w <<< "$args"
+    case "${w[0]##*/}" in bash|sh|dash) ;; *) continue ;; esac
+    case "${w[1]##*/}" in update.sh|startup.sh|simulation.sh) ;; *) continue ;; esac
+    started=$(( btime + ticks / clk ))
+    (( started <= mtime + 2 )) && return 0
+  done <<< "$snap"
+  return 1
+}
+
+# --- launch markers and the launch supervisor -----------------------------------------
+# Every asynchronous launch that may change the network (standard workers, apt_update,
+# client_offline, the armed burst, restore-only and the readiness check) runs under
+# cs_supervise.py, a child subreaper that reaps the command AND every descendant that
+# outlives its parent, whatever session or process group it moved to. Every launch, and
+# every inline network section of a scheduler, has a marker file $dir/.launch.XXXXXX shared
+# by all schedulers on the host (0644: other accounts read it, only its owner appends).
+#   v2 BOOT OWNER KIND NAME  header, created and fsynced under the scripts lock before anything
+#                            starts. KIND is std, nonstd (apt/offline), burst, restore, check
+#                            or inline. OWNER is the scheduler's pid:start-ticks.
+#   spawn PID:TICKS          the launcher: the supervisor process it started
+#   super PID                the supervisor: it is a subreaper and starts the command now
+#   noreaper REASON          the supervisor: no subreaper, so nothing was started
+#   child PID                the supervisor: the command's pid
+#   done RC                  the supervisor: the command and every descendant are reaped
+#                            (inline: the scheduler finished the section). RC is only the
+#                            command's status; it never means the network was restored.
+#   abandoned                a restarted scheduler found its own section still open
+# _marker_resolve FILE prints "STATE KIND NAME ID": done | stale (an earlier boot) | empty |
+# pending (being started) | running (its supervisor or section owner is alive; ID is what to
+# signal) | hold | unknown. hold = the launch ended without "done" (supervisor or scheduler
+# killed or crashed, so descendants may live on outside any proof), or a noreaper, damaged
+# or legacy (.handoff.*) marker. unknown = unreadable. Only done, stale and empty markers are
+# deleted, and only under the scripts lock. hold and unknown are reported as network_hold
+# and block arming; a reboot (new boot id) releases them. Nothing here proves that a request
+# already handed to NetworkManager/systemd over D-Bus is finished.
+_launch_ledger=()                 # previous in-memory API, kept empty for older callers
+_spawned_pid=""                   # the command's pid of the last launch (empty: not yet known)
+_spawned_marker=""                # its marker file
+_spawned_super=""                 # its supervisor's pid:start-ticks
+_MARKER_LIVE="pending running hold unknown"
+_marker_kinds=" std nonstd burst restore check inline "
+# Print pid:start-tick of a live process.
+_pid_identity() {
+  local record parent session started state
+  record=$(_proc_stat "$1") || return 1
+  read -r parent session started state <<< "$record"
+  printf '%s:%s' "$1" "$started"
+}
+# live | dead | unknown for an identity "pid:ticks" ("pid:?" = ticks unreadable). A process
+# that exists but cannot be read, or an unreadable process table, is unknown, never dead.
+_identity_state() {
+  local pid="${1%%:*}" ticks="${1#*:}" record parent session started state root="${_CS_PROC_ROOT:-/proc}"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || { echo unknown; return; }
+  if [[ "$ticks" != "?" ]] && _pid_is "$pid" "$ticks"; then echo live; return; fi
+  if record=$(_proc_stat "$pid"); then
+    read -r parent session started state <<< "$record"
+    if [[ "$state" == Z || "$state" == X ]]; then echo dead
+    elif [[ "$ticks" == "?" ]]; then echo unknown
+    elif [[ "$started" == "$ticks" ]]; then echo live
+    else echo dead; fi
+    return
+  fi
+  [[ -e "$root/$pid" ]] && { echo unknown; return; }
+  [[ -d "$root" && -r "$root" && -x "$root" ]] || { echo unknown; return; }
+  echo dead
+}
+_cs_supervisor() { printf '%s' "${_CS_SUPERVISOR:-$(_standard_sim_dir)/cs_supervise.py}"; }
+_marker_resolve_once() {
+  local f=$1 k a b c d boot="" owner="" kind="" name="" spawn="" sup="" rc="" bad=0 nr=0 ab=0 hdr=0
+  local now id st legacy=0 idre='^[1-9][0-9]*:([0-9]+|\?)$' pidre='^[1-9][0-9]*$'
+  [[ -f $f && ! -L $f && -r $f ]] || { echo "unknown ? ? ?"; return; }
+  [[ ${f##*/} == .handoff.* ]] && legacy=1
+  [[ -s $f ]] || { echo "empty ? ? ?"; return; }
+  { while read -r k a b c d; do
+      case $k in
+        v2) hdr=$((hdr + 1)); boot=$a; owner=$b; kind=$c; name=$d ;;
+        launch) if (( legacy )); then boot=$a; else bad=1; fi ;;
+        spawn) if [[ -z $spawn && $a =~ $idre ]]; then spawn=$a; else bad=1; fi ;;
+        super) if [[ -z $sup && $a =~ $pidre ]]; then sup=$a; else bad=1; fi ;;
+        child) [[ $a =~ $pidre ]] || bad=1 ;;
+        done) if [[ -z $rc && $a =~ ^[0-9]+$ ]]; then rc=$a; else bad=1; fi ;;
+        noreaper) nr=1 ;;
+        abandoned) ab=1 ;;
+        *) (( legacy )) || bad=1 ;;
+      esac
+    done < "$f"; } 2>/dev/null || { echo "unknown ? ? ?"; return; }
+  now=$(_boot_id)
+  # A marker of an earlier boot names nothing alive: a reboot ends every process of that boot.
+  if [[ -n $boot && $boot != unknown && -n $now && $boot != "$now" ]] && (( legacy || hdr == 1 )); then
+    echo "stale ${kind:-?} ${name:-?} ?"; return
+  fi
+  (( legacy )) && { echo "hold ? legacy ?"; return; }
+  if (( hdr != 1 )) || [[ -z $boot || ! $owner =~ $idre || $_marker_kinds != *" $kind "* || ! $name =~ ^[A-Za-z0-9_.-]+$ ]]; then
+    echo "hold ? damaged ?"; return
+  fi
+  (( bad || nr || ab )) && { echo "hold $kind $name ?"; return; }
+  [[ -n $rc ]] && { echo "done $kind $name ?"; return; }
+  if [[ $kind == inline ]]; then
+    id=$owner; st=$(_identity_state "$id")
+    case $st in live) echo "running $kind $name $id" ;; dead) echo "hold $kind $name ?" ;; *) echo "unknown $kind $name ?" ;; esac
+    return
+  fi
+  if [[ -n $sup ]]; then
+    if [[ -n $spawn ]]; then
+      [[ ${spawn%%:*} == "$sup" ]] || { echo "hold $kind $name ?"; return; }
+      id=$spawn
+    else
+      id="$sup:?"
+    fi
+    st=$(_identity_state "$id")
+    case $st in live) echo "running $kind $name $id" ;; dead) echo "hold $kind $name ?" ;; *) echo "unknown $kind $name $id" ;; esac
+    return
+  fi
+  if [[ -n $spawn ]]; then
+    st=$(_identity_state "$spawn")
+    case $st in live) echo "pending $kind $name $spawn" ;; dead) echo "hold $kind $name ?" ;; *) echo "unknown $kind $name $spawn" ;; esac
+    return
+  fi
+  # Header only: a live owner is starting it; a dead one may have started something unrecorded.
+  [[ $(_identity_state "$owner") == live ]] && { echo "pending $kind $name ?"; return; }
+  echo "hold $kind $name ?"
+}
+# A supervisor writes "done" and then exits: a hold seen after its exit is re-read once, so a
+# done written between the first read and the liveness check is not mistaken for a hold.
+_marker_resolve() {
+  local r
+  r=$(_marker_resolve_once "$1")
+  [[ $r == hold* ]] && r=$(_marker_resolve_once "$1")
+  printf '%s\n' "$r"
+}
+# Fill _marker_view with "STATE KIND NAME ID FILE" for every marker that is not deleted. Under
+# the scripts lock, done, stale and empty markers are deleted (a done restore marker only once
+# the restore intent no longer names it). An unlistable directory is one unknown entry.
+_marker_view=()
+_marker_scan() {
+  local dir f r st kind view=() intent=""
+  dir=$(_standard_sim_dir)
+  _marker_view=()
+  if [[ -e $dir && ! ( -d $dir && -r $dir && -x $dir ) ]]; then _marker_view=("unknown ? ? ? $dir"); return 0; fi
+  [[ -d $dir ]] || return 0
+  if (( _CS_LOCK_DEPTH > 0 )) && [[ -e $dir/rogue_restore.intent ]]; then
+    intent=$({ sed -n 's/^marker=//p' "$dir/rogue_restore.intent"; } 2>/dev/null | tail -1)
+    [[ -n $intent ]] || intent="(unreadable)"
+  fi
+  for f in "$dir"/.launch.* "$dir"/.handoff.*; do
+    [[ -e $f || -L $f ]] || continue
+    r=$(_marker_resolve "$f"); st=${r%% *}; kind=${r#* }; kind=${kind%% *}
+    if (( _CS_LOCK_DEPTH > 0 )) && { [[ $st == stale || $st == empty ]] \
+         || { [[ $st == done ]] && [[ $kind != restore || ( -z $intent || ( $intent != "$f" && $intent != "(unreadable)" ) ) ]]; }; }; then
+      rm -f "$f" 2>/dev/null
+      [[ -e $f || -L $f ]] && view+=("unknown ? ? ? $f")
+      continue
+    fi
+    view+=("$r $f")
+  done
+  _marker_view=("${view[@]}")
+}
+# 0 when the last scan holds an entry whose state is in $1 and kind in $2 ("all" = any kind;
+# an entry of unknown kind matches every kind) and, when $3 is set, whose name is $3.
+_markers_match() {
+  local states=" $1 " kinds=" $2 " want=${3:-} v st kind nm rest
+  for v in "${_marker_view[@]}"; do
+    read -r st kind nm rest <<< "$v"
+    [[ $states == *" $st "* ]] || continue
+    [[ $kinds == " all " || $kind == '?' || $kinds == *" $kind "* ]] || continue
+    [[ -z $want || $nm == '?' || $nm == "$want" ]] || continue
+    return 0
+  done
+  return 1
+}
+# Print the files of held or unknown markers (one per line), from a fresh scan.
+_launch_hold_files() {
+  local v
+  _marker_scan
+  for v in "${_marker_view[@]}"; do
+    case ${v%% *} in hold|unknown) printf '%s\n' "${v##* }" ;; esac
+  done
+}
+_launch_hold_present() { [[ -n "$(_launch_hold_files)" ]]; }
+# Tell the operator once a minute what is held and how it is released.
+_launch_hold_log() {
+  local files
+  (( SECONDS - ${_launch_hold_logged:--999} >= 60 )) || return 0
+  files=$(_launch_hold_files | tr '\n' ' ')
+  [[ -n $files ]] || return 0
+  _launch_hold_logged=$SECONDS
+  echo "network_hold launch_hold: a supervised launch or network section ended without proof that all its processes finished, or its marker is unreadable or damaged ($files). The rogue_dns_burst stays unarmed. A reboot of this client releases it (markers carry the boot id); nothing is deleted automatically." | tee -a "${LOG_FILE:-/dev/null}"
+}
+# Print the exit status recorded in a done marker; nothing (status 1) when it is not done.
+_marker_done_rc() {
+  local r
+  r=$(_marker_resolve "$1")
+  [[ ${r%% *} == done ]] || return 1
+  awk '$1 == "done" && $2 ~ /^[0-9]+$/ { print $2; exit }' "$1" 2>/dev/null
+}
+# Create a marker (caller holds the scripts lock): exclusive, 0644, header fsynced with its
+# directory. Prints the path; fails, removing what it made, when any step fails.
+_marker_create() {
+  local kind=$1 name=$2 owner boot
+  owner=$(_pid_identity "$$") || owner="$$:?"
+  boot=$(_boot_id); [[ -n $boot ]] || boot=unknown
+  python3 - "$(_standard_sim_dir)" "v2 $boot $owner $kind $name" <<'PY'
+import os, secrets, sys
+d, header = sys.argv[1], sys.argv[2]
+for _ in range(20):
+    path = os.path.join(d, ".launch." + secrets.token_hex(6))
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        break
+    except FileExistsError:
+        continue
+else:
+    sys.exit(1)
+try:
+    os.fchmod(fd, 0o644)
+    data = (header + "\n").encode()
+    if os.write(fd, data) != len(data):
+        raise OSError("short write")
+    os.fsync(fd)
+    os.close(fd)
+    fd = -1
+    dfd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+except BaseException:
+    if fd >= 0:
+        os.close(fd)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    raise
+print(path)
+PY
+}
+# _supervised_launch KIND NAME log|inherit [--never-signal] -- CMD...  (caller holds the lock)
+# Creates the marker, starts the supervisor in the background and records it. Returns 0 once
+# started; the marker then holds every scheduler until the supervisor writes done. Returns 1
+# when nothing was started. Waits up to ~2.5s for the command's pid (_spawned_pid); a slower
+# start is still fully held by its marker.
+_supervised_launch() {
+  local kind=$1 name=$2 outmode=$3 dir sup marker pid ident i line
+  shift 3
+  local -a flags=()
+  while [[ $# -gt 0 && $1 != -- ]]; do flags+=("$1"); shift; done
+  [[ ${1:-} == -- ]] && shift
+  _spawned_pid=""; _spawned_marker=""; _spawned_super=""
+  dir=$(_standard_sim_dir)
+  sup=$(_cs_supervisor)
+  if [[ ! -r $sup ]]; then
+    echo "launch $name: supervisor $sup is missing; not started" | tee -a "${LOG_FILE:-/dev/null}"
+    return 1
+  fi
+  _marker_scan
+  marker=$(_marker_create "$kind" "$name" 2>> "$dir/sim.log") || {
+    echo "launch $name: cannot create its launch marker; not started" | tee -a "${LOG_FILE:-/dev/null}"
+    return 1
+  }
+  _spawned_marker=$marker
+  if [[ $outmode == log ]]; then
+    python3 "$sup" "$marker" "${flags[@]}" -- "$@" >> "$dir/sim.log" 2>&1 9>&- &
+  else
+    python3 "$sup" "$marker" "${flags[@]}" -- "$@" 9>&- &
+  fi
+  pid=$!
+  ident=$(_pid_identity "$pid") || ident="$pid:?"
+  _spawned_super=$ident
+  { printf 'spawn %s\n' "$ident" >> "$marker"; } 2>/dev/null \
+    || echo "launch $name: cannot record its supervisor in $marker; it stays held" | tee -a "${LOG_FILE:-/dev/null}"
+  for ((i = 0; i < 25; i++)); do
+    line=$(awk '$1 == "child" { print $2; exit } $1 == "noreaper" || $1 == "done" { print "-"; exit }' "$marker" 2>/dev/null)
+    [[ -n $line ]] && break
+    sleep 0.1
+  done
+  [[ $line =~ ^[1-9][0-9]*$ ]] && _spawned_pid=$line
+  return 0
+}
+# Signal the supervisors of running markers of kinds $2 (from the last scan). TERM makes a
+# supervisor forward TERM to its children, USR2 forwards KILL; it keeps reaping either way.
+_signal_marker_supers() {
+  local sig=$1 kinds=" $2 " v st kind nm id rest
+  for v in "${_marker_view[@]}"; do
+    read -r st kind nm id rest <<< "$v"
+    [[ $st == running && $kinds == *" $kind "* && $id != *'?'* ]] || continue
+    _signal_sim_pids "$sig" "$id"
+  done
+}
+# --- previous ledger API, now answered from the shared markers ---
+_ledger_is_nonstandard() { [[ "$1" == apt_update.sh || "$1" == client_offline.sh ]]; }
+_ledger_live() {
+  local v
+  _marker_scan
+  for v in "${_marker_view[@]}"; do
+    case ${v%% *} in done|stale|empty) ;; *) printf '%s\n' "$v" ;; esac
+  done
+  return 0
+}
+# 0 when an apt_update.sh / client_offline.sh may be running (a marker, an unknown marker, or
+# the process table), or the table cannot be read. These are waited for, never killed.
+_nonstandard_launch_live() {
+  local dir snap pid ppid sid ticks state args
+  dir=$(_standard_sim_dir)
+  _marker_scan
+  _markers_match "$_MARKER_LIVE" nonstd && return 0
+  snap=$(_proc_snapshot_strict) && [[ -n "$snap" ]] || return 0
+  while read -r pid ppid sid ticks state args; do
+    case "$args" in "bash $dir/apt_update.sh"*|"bash $dir/client_offline.sh"*) return 0 ;; esac
+  done <<< "$snap"
+  return 1
+}
+# _spawn_tracked NAME setsid|plain log|inherit CMD...: start a sim under the supervisor (it is
+# the session leader, so the session argument is no longer used). apt_update.sh is never
+# signalled; apt_update/client_offline are waited for, never stopped, by arming.
+_spawn_tracked() {
+  local name=$1 outmode=$3 kind=std
+  shift 3
+  local -a flags=()
+  _ledger_is_nonstandard "$name" && kind=nonstd
+  [[ $name == apt_update.sh ]] && flags=(--never-signal)
+  _supervised_launch "$kind" "$name" "$outmode" "${flags[@]}" -- "$@"
+}
+# 0 once no standard or burst launch is still being started (each has a supervisor that a
+# stop can signal); 1 after ~3s, or at once for a held or unknown one.
+_ledger_standard_settle() {
+  local i
+  for ((i = 0; i < 30; i++)); do
+    _marker_scan
+    _markers_match "hold unknown" "std burst" && return 1
+    _markers_match pending "std burst" || return 0
+    sleep 0.1
+  done
+  return 1
+}
+# 0 when every standard launch has finished with all its processes (done).
+_ledger_standard_gone() {
+  _marker_scan
+  ! _markers_match "$_MARKER_LIVE" "std burst"
+}
+# --- inline network sections -------------------------------------------------------------
+# A scheduler's own link/NM work (connect, reconnect, adapter up/down, NM reload) runs between
+# _net_section_begin and _net_section_end. Begin takes the scripts lock, re-checks the burst
+# guard and writes an inline marker before releasing it, so it is atomic against another
+# scheduler's arming (which holds the same lock and refuses while the marker is open). Its
+# background nmcli children are tracked by pid and start time (_wait_child). A config reload
+# (USR1) does not wait for one: the wait returns at once, the child stays tracked and the
+# section stays open, and _net_may_act holds every further network action of this scheduler
+# until the child is proved gone; reload, status and the kill switch go on meanwhile. Cleanup
+# a held action could not do is queued (_net_defer) and run by _net_section_end inside the
+# still-open section. An open section is closed at the next begin, before arming and at each
+# loop pass, and only when all its children are proved gone AND its queued cleanup has run;
+# one left open by a scheduler that died (or re-exec'd inside it) is held until a reboot.
+# Launches that can change the link (apt_update, client_offline, ordinary rogue_dns, a
+# rogue_dns restore) check _net_launch_conflict under the same lock, so no scheduler starts
+# one beside another scheduler's open, held or unknown section (or client_offline window);
+# a begin waits for the same set. A held or unknown one (its owner died; its nmcli or sudo
+# child may still run) therefore stops all new network work, sections included, and arming,
+# until a reboot (network_hold); status, config reload, the kill switch and non-network sims
+# go on.
+_net_section_open=""
+# 0 when network work must not start: the scheduler's guard when loaded, else (startup.sh)
+# the burst's files and markers, conservatively.
+_net_guard_held() {
+  local dir
+  if declare -F rogue_dns_burst_guard_active >/dev/null; then rogue_dns_burst_guard_active; return; fi
+  dir=$(_standard_sim_dir)
+  [[ -e $dir/rogue_restore.intent || -e $dir/rogue_dns_burst.launch ]] && return 0
+  case "$(_sim_state_phase "$dir/rogue_dns_burst.state")" in none|dhcp) ;; *) return 0 ;; esac
+  case "$(_sim_state_phase "$dir/rogue_dns.state")" in none|dhcp) ;; *) return 0 ;; esac
+  _marker_scan
+  _markers_match "$_MARKER_LIVE" "burst restore check" && return 0
+  standard_sim_running rogue_dns_burst.sh && return 0
+  return 1
+}
+# _wait_child's status for "reload requested; the child still runs and stays tracked".
+_NET_DEFERRED=200
+# Cleanup a held action could not do: "function argument" pairs, run by _net_section_end
+# before the section may close (so arming cannot overtake it).
+_net_deferred=()
+# 0 when this scheduler may start network work now ($1 names it for the log). No while a
+# reload is pending (the loop is on its way to re-read the config, so nothing new starts and
+# the section falls through promptly), and no while a child of the open section that a
+# reload stopped waiting for is still running or of unknown state.
+_net_may_act() {
+  local left
+  if [[ "${_sim_reload:-0}" == 1 ]]; then
+    echo "network: reload pending; ${1:-network work} skipped" | tee -a "${LOG_FILE:-/dev/null}"
+    return 1
+  fi
+  (( ${#_net_section_pids[@]} )) || return 0
+  if left=$(_net_section_drained); then
+    _net_section_pids=()
+    return 0
+  fi
+  echo "network: nmcli pid ${left%%:*} from an interrupted operation is still running; ${1:-network work} held" | tee -a "${LOG_FILE:-/dev/null}"
+  return 1
+}
+# The reload check of _net_may_act alone, for polling loops (no log line per poll).
+_net_reload_pending() { [[ "${_sim_reload:-0}" == 1 ]]; }
+_net_defer() {
+  local i
+  for ((i = 0; i < ${#_net_deferred[@]}; i += 2)); do
+    [[ ${_net_deferred[i]} == "$1" && ${_net_deferred[i+1]} == "${2-}" ]] && return 0
+  done
+  _net_deferred+=("$1" "${2-}")
+  echo "network: $1 ${2-} deferred until its section can close" | tee -a "${LOG_FILE:-/dev/null}"
+}
+# Run queued cleanup inside the open section; an entry that fails or is held again stays queued.
+_net_run_deferred() {
+  local i keep=()
+  (( ${#_net_deferred[@]} )) || return 0
+  for ((i = 0; i < ${#_net_deferred[@]}; i += 2)); do
+    if ! "${_net_deferred[i]}" "${_net_deferred[i+1]}"; then
+      keep+=("${_net_deferred[i]}" "${_net_deferred[i+1]}")
+    fi
+  done
+  _net_deferred=("${keep[@]}")
+}
+# 0 (with a log line naming $2) when, in the last scan, another network section (any
+# scheduler; this one's own open section is excluded, its children are _net_may_act's job) or
+# a client_offline window is in one of the states $1, or an entry is unreadable. Called under
+# the scripts lock, so the check and the work that follows are atomic against a section begin
+# or a launch of another scheduler.
+_net_conflict() {
+  local states=" $1 " v st kind nm id f
+  _marker_scan
+  for v in "${_marker_view[@]}"; do
+    read -r st kind nm id f <<< "$v"
+    [[ $states == *" $st "* ]] || continue
+    [[ -n $_net_section_open && $f == "$_net_section_open" ]] && continue
+    case $kind in
+      inline|'?') ;;
+      nonstd) [[ $nm == client_offline.sh || $nm == '?' ]] || continue ;;
+      *) continue ;;
+    esac
+    echo "network: ${2:-network work} waits: ${kind} ${nm} is ${st} ($f)" | tee -a "${LOG_FILE:-/dev/null}"
+    [[ $st == hold || $st == unknown ]] && declare -F _launch_hold_log >/dev/null && _launch_hold_log
+    return 0
+  done
+  return 1
+}
+# A section begin or a launch that can change the link (apt_update, client_offline, ordinary
+# rogue_dns, a rogue_dns restore) waits for every such section or window, a held or unknown
+# one included (until its reboot).
+_net_launch_conflict() { _net_conflict "$_MARKER_LIVE" "$1"; }
+_net_section_begin() {
+  local reuse=0
+  if ! _net_section_end; then
+    # The section stays open: a child of it still runs, or its queued cleanup has not run. Only
+    # the second case (and no reload pending) goes on, inside the same open section, so the
+    # cleanup is retried at its end and the network is still managed meanwhile.
+    if _net_reload_pending || { [[ -n $_net_section_open ]] && ! _net_section_drained >/dev/null; }; then
+      echo "network section $1: the previous section's network process is still running; skipped this pass" | tee -a "${LOG_FILE:-/dev/null}"
+      return 1
+    fi
+    [[ -n $_net_section_open ]] && reuse=1
+  fi
+  if ! _cs_lock_acquire "${_launch_lock_secs:-2}"; then
+    echo "network section $1: scripts lock busy (arming?); skipped this pass" | tee -a "${LOG_FILE:-/dev/null}"
+    return 1
+  fi
+  if _net_guard_held; then _cs_lock_release; return 1; fi
+  # Two schedulers' sections never overlap, and none begins in a client_offline window (the link
+  # is down on purpose) or beside a held or unknown one: its owner died and its child may still
+  # change the link, so no reconnect or recovery starts until a reboot (network_hold).
+  if _net_launch_conflict "network section $1"; then
+    _cs_lock_release
+    return 1
+  fi
+  if (( reuse )); then
+    _cs_lock_release
+    echo "network section $1: continuing in $_net_section_open (queued cleanup pending)" | tee -a "${LOG_FILE:-/dev/null}"
+    return 0
+  fi
+  if ! _net_section_open=$(_marker_create inline "$1" 2>/dev/null); then
+    _net_section_open=""
+    _cs_lock_release
+    echo "network section $1: cannot write its marker; skipped" | tee -a "${LOG_FILE:-/dev/null}"
+    return 1
+  fi
+  _cs_lock_release
+  return 0
+}
+# Register a background network child (nmcli started with `&`) of THIS shell with the open
+# section, by pid and start time. A child already gone (kill -0 fails: bash has reaped it, so
+# the pid is not reused yet for us) needs no record; one that exists but cannot be read is
+# recorded as unknown, which keeps the section open.
+_net_section_pids=()
+# Returns 0 only when the child was recorded.
+_net_section_track() {
+  local id
+  [[ -n $_net_section_open ]] || return 1
+  kill -0 "$1" 2>/dev/null || return 1
+  id=$(_pid_identity "$1") || id="$1:?"
+  _net_section_pids+=("$id")
+}
+# Forget a child once it has exited (its status was collected by wait).
+_net_section_untrack() {
+  local id keep=()
+  for id in "${_net_section_pids[@]}"; do
+    [[ ${id%%:*} == "$1" ]] || keep+=("$id")
+  done
+  _net_section_pids=("${keep[@]}")
+}
+# 0 when every child the section started is proved gone; else prints the first that is not.
+_net_section_drained() {
+  local id
+  for id in "${_net_section_pids[@]}"; do
+    [[ $(_identity_state "$id") == dead ]] || { printf '%s' "$id"; return 1; }
+  done
+  return 0
+}
+# Close the section only once its children are proved gone and its queued cleanup has run:
+# done is appended then, never for an interrupted wait, a child that is still (or may be)
+# running, or cleanup still queued. Until then the marker stays open, so this scheduler and
+# every other one refuse to arm (and other schedulers' link-changing launches wait), and 1 is
+# returned (the caller skips new network work; the next end retries). The cleanup runs here,
+# inside the open section, once no reload is pending. If the scheduler dies meanwhile the
+# open marker is held until a reboot. Queued cleanup with no section open also returns 1.
+_net_section_end() {
+  local left
+  if [[ -z $_net_section_open ]]; then
+    (( ${#_net_deferred[@]} == 0 ))
+    return
+  fi
+  if ! left=$(_net_section_drained); then
+    echo "network section: network process ${left%%:*} still running; section $_net_section_open stays open (arming held)" | tee -a "${LOG_FILE:-/dev/null}"
+    return 1
+  fi
+  _net_section_pids=()
+  if (( ${#_net_deferred[@]} )); then
+    _net_reload_pending && return 1
+    _net_run_deferred
+    if ! left=$(_net_section_drained); then
+      echo "network section: cleanup left network process ${left%%:*} running; section $_net_section_open stays open (arming held)" | tee -a "${LOG_FILE:-/dev/null}"
+      return 1
+    fi
+    _net_section_pids=()
+    if (( ${#_net_deferred[@]} )); then
+      echo "network section: queued cleanup (${_net_deferred[*]}) not done; section $_net_section_open stays open (arming held)" | tee -a "${LOG_FILE:-/dev/null}"
+      return 1
+    fi
+  fi
+  { printf 'done 0\n' >> "$_net_section_open"; } 2>/dev/null \
+    || echo "network section: cannot close $_net_section_open; it holds arming while this scheduler runs" | tee -a "${LOG_FILE:-/dev/null}"
+  _net_section_open=""
+  _net_section_pids=()
+  return 0
+}
+# At scheduler start: a section of THIS process identity still open was cut off by an exec or
+# never closed; its children may still run, so it is marked abandoned (held until a reboot).
+_net_sections_abandon_own() {
+  local dir f me k b owner kind rest
+  dir=$(_standard_sim_dir)
+  me=$(_pid_identity "$$") || return 0
+  for f in "$dir"/.launch.*; do
+    [[ -f $f && ! -L $f ]] || continue
+    { read -r k b owner kind rest < "$f"; } 2>/dev/null || continue
+    [[ $k == v2 && $kind == inline && $owner == "$me" ]] || continue
+    grep -q '^done ' "$f" 2>/dev/null && continue
+    { printf 'abandoned\n' >> "$f"; } 2>/dev/null
+    echo "network section $f was left open by this scheduler before a restart; held until a reboot" | tee -a "${LOG_FILE:-/dev/null}"
+  done
 }
 
 # Enumerate EVERY non-loopback interface (not just the default-route one that
