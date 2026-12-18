@@ -47,6 +47,7 @@ _wired_mab_conn_name() {
 # a fresh authentication (a distinct switch/RADIUS event), same as the
 # wireless fast-fail path.
 _wired_auth_fail_build_profile() {
+  _net_may_act "wired 802.1X profile rebuild" || return 1
   local name; name=$(_wired_1x_conn_name)
   [[ -z "${eadapter:-}" ]] && return 1
   nmcli -t -f NAME connection show 2>/dev/null | grep -Fxq "$name" && nmcli connection delete "$name" >/dev/null 2>&1
@@ -79,14 +80,17 @@ wired_auth_fail_run() {
   echo "Running Wired 802.1X Auth Failure (iface=${eadapter})" | tee -a ${LOG_FILE}
   for i in {1..100}; do
     echo Iteration $i of 100 | tee -a ${LOG_FILE}
+    _net_may_act "wired auth_fail iteration" || return 1
     _wired_auth_fail_build_profile
     # Event-driven: `nmcli connection up` returns the instant the switch/
     # RADIUS rejects the bad EAP creds instead of blocking for the whole -w
     # window. $wait is only the silent-switch backstop (see _connect_outcome,
     # network_common.sh).
+    # A reload that leaves nmcli running stops the loop (no down beside the live up).
+    _net_may_act "nmcli activation" || return 1
     nmcli -w 5 connection up "$name" >/dev/null 2>&1 &
-    _connect_outcome 5 $! || true
-    nmcli -w 5 connection down "$name" >/dev/null 2>&1 || true
+    _connect_outcome 5 $! || { _net_deferred_rc $? && return 1; }
+    _nm_bg -w 5 connection down "$name" || { _net_deferred_rc $? && return 1; }
   done
 }
 
@@ -98,6 +102,7 @@ wired_auth_fail_run() {
 # enough to trigger (and fail) MAB.
 _wired_mac_auth_fail_build_profile() {
   local name; name=$(_wired_mab_conn_name)
+  _net_may_act "wired MAB profile rebuild" || return 1
   [[ -z "${eadapter:-}" ]] && return 1
   nmcli -t -f NAME connection show 2>/dev/null | grep -Fxq "$name" && nmcli connection delete "$name" >/dev/null 2>&1
   nmcli connection add type ethernet con-name "$name" ifname "$eadapter" \
@@ -121,20 +126,24 @@ wired_mac_auth_fail_run() {
     return 1
   fi
   echo "Running Wired MAC Auth Failure (spoofed MAC deny-list test, target=${mac_auth_fail_mac}, iface=${eadapter})" | tee -a ${LOG_FILE}
+  _net_may_act "wired mac_auth_fail" || return 1
   _wired_mac_auth_fail_build_profile
   for i in {1..100}; do
     echo Iteration $i of 100 | tee -a ${LOG_FILE}
+    _net_may_act "nmcli activation" || return 1
     nmcli -w 5 connection up "$name" >/dev/null 2>&1 &
-    _connect_outcome 5 $! || true
+    _connect_outcome 5 $! || { _net_deferred_rc $? && return 1; }
     # Log the ACTUAL interface MAC read from sysfs (belt-and-suspenders,
     # mirrors the wireless mac_auth_fail loop) so a spoof that silently
     # doesn't land is diagnosable from the log alone.
     _mac_actual=$(cat "/sys/class/net/${eadapter}/address" 2>/dev/null)
     echo "  [wired mac_auth_fail] target_mac=${mac_auth_fail_mac} actual_iface_mac=${_mac_actual}" | tee -a ${LOG_FILE}
-    nmcli -w 5 connection down "$name" >/dev/null 2>&1 || true
+    _nm_bg -w 5 connection down "$name" || { _net_deferred_rc $? && return 1; }
   done
   # Delete the spoofed profile so a subsequent maintenance reconnect (plain
-  # DHCP) never inherits the cloned MAC.
+  # DHCP) never inherits the cloned MAC. Held: wired_1x_restore (run or deferred by the
+  # caller) deletes it.
+  _net_may_act "wired MAB profile delete" || return 1
   nmcli connection delete "$name" >/dev/null 2>&1 || true
 }
 
@@ -143,12 +152,16 @@ wired_mac_auth_fail_run() {
 # $eadapter so the box is reachable again for updates between cycles — the
 # wired counterpart of the `connect_wifi 5` maintenance reconnect at the end
 # of the wireless block.
+# Returns 1 only when held before it changed anything (the caller defers it); a reload during
+# the final activation leaves that activation running in the open section, which is enough.
 wired_1x_restore() {
   [[ -z "${eadapter:-}" ]] && return 0
+  _net_may_act "wired restore" || return 1
   nmcli connection delete "$(_wired_1x_conn_name)" >/dev/null 2>&1 || true
   nmcli connection delete "$(_wired_mab_conn_name)" >/dev/null 2>&1 || true
   # `nmcli device connect` activates the best-matching profile for this
   # device (or NM's auto-created default DHCP one) — the ethernet equivalent
   # of the wireless connect_wifi maintenance reconnect.
-  nmcli -w 10 device connect "$eadapter" >/dev/null 2>&1 || true
+  _nm_bg -w 10 device connect "$eadapter" || true
+  return 0
 }

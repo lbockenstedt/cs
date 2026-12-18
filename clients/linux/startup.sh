@@ -211,8 +211,18 @@ detect_wlan_adapter
 detect_eth_adapter
 if [[ -n ${wladapter} ]]; then echo WLAN Adapter name $wladapter | tee -a /usr/local/scripts/sim.log; fi
 if [[ -n ${eadapter} ]]; then echo Wired Adapter name $eadapter | tee -a /usr/local/scripts/sim.log; fi
+# Bringing the links up is a network section (see common.sh _net_section_begin): skipped while a
+# rogue_dns_burst is armed or restoring, another scheduler holds the scripts lock (its own
+# recovery and connects bring the links up then), or a section or client_offline window of this
+# boot is live, held or unknown (a dead owner's child may still change the link; network_hold
+# until a reboot).
+if _launch_lock_secs=10 _net_section_begin startup_link_up; then
 if [[ "$sim_phy" == wireless && -n ${wladapter} ]]; then sudo rfkill unblock wifi; sudo ip link set dev "$wladapter" up; fi
 if [[ -n ${eadapter} ]]; then sudo ip link set dev $eadapter up; fi
+_net_section_end
+else
+echo "startup: link bring-up skipped (rogue_dns_burst guard or scripts lock busy)" | tee -a /usr/local/scripts/sim.log
+fi
 echo -----------------------------| tee -a /usr/local/scripts/sim.log
 #------------------------------------------------------------
 #Running Updates

@@ -220,6 +220,8 @@ def build_client_rows(spoke, now: float | None = None
             "dns_ceiling": c.get("dns_ceiling") or 0,
             "simulation_id": eff_sim_id,
             "active_simulations": c.get("active_simulations") or [],
+            "network_hold": c.get("network_hold") or "",
+            "deferred_simulations": c.get("deferred_simulations") or [],
             "last_seen": last_seen if last_seen is not None else "—",
             "error_count": len(c.get("recent_errors") or []),
             "recent_errors": c.get("recent_errors") or [],

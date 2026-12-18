@@ -38,11 +38,14 @@ manage_connection() {
     echo "  [connect] no SSID assigned yet (awaiting spoke placement) — skipping ${action}" | tee -a ${LOG_FILE}
     return 1
   fi
+  _net_may_act "connection ${action}" || return 1
 
   # ---- down: deactivate immediately, no event watch needed -----------------
   if [[ "$action" == "down" ]]; then
-    nmcli -w "$wait_time" connection down "$target_ssid" >/dev/null 2>&1 || true
-    return
+    # Through _wait_child: a reload does not wait out the -w cap (the section stays open).
+    _nm_bg -w "$wait_time" connection down "$target_ssid"
+    _net_deferred_rc $? && return "${_NET_DEFERRED:-200}"
+    return 0
   fi
 
   # ---- up: cycle (only if forced/persistent-fail), scan-wait, then associate -
@@ -52,6 +55,7 @@ manage_connection() {
       echo "  [radio] cycle deferred — adapter mid-connect/associated, letting it finish" | tee -a ${LOG_FILE}
     else
       echo "  [radio] cycling radio (reset=${reset:-no}, reconnect-fails=${_reconnect_fails:-0})" | tee -a ${LOG_FILE}
+      _net_may_act "radio cycle" || return 1
       nmcli radio wifi off
       nmcli radio wifi on
       _wait_radio_ready 15
@@ -66,8 +70,13 @@ manage_connection() {
   # Event-driven: `nmcli connection up` returns the instant activation completes
   # (success) or the AP drops the link (failure — e.g. a blocked-MAC deauth in
   # the auth_fail flap). $wait_time is only the silent-AP backstop.
+  _net_may_act "nmcli activation" || return 1
   nmcli -w "$wait_time" connection up "$target_ssid" >/dev/null 2>&1 &
-  if _connect_outcome "$wait_time" $!; then
+  _connect_outcome "$wait_time" $!
+  local outcome=$?
+  # A reload left nmcli running: not a failed connect, do not count or retry it.
+  _net_deferred_rc "$outcome" && return "$outcome"
+  if (( outcome == 0 )); then
     if [[ "$track" == "1" ]]; then
       _reconnect_fails=0
       echo "  [connect] SUCCESS — scan-wait ramp reset to 20s" | tee -a ${LOG_FILE}
