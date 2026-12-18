@@ -263,7 +263,7 @@ _safe_script_name() {
 # Verify required payload files exist in a base directory.
 #
 # Checks:
-#   $base_dir/cs_supervise.py    — regular, non-empty, readable
+#   $base_dir/cs_supervise.py    — regular, non-empty, executable, readable
 #   $base_dir/rogue_dns_burst_v2.sh — regular, non-empty, executable, readable
 #   T3 pair at one of: $base_dir/t3/, $base_dir/, $base_dir/linux/
 #     (catalog.py + iot_catalog.json, both regular, readable, non-empty)
@@ -277,8 +277,8 @@ _safe_script_name() {
 #------------------------------------------------------------
 _required_payload_present() {
     local base_dir="$1"
-    # Check cs_supervise.py: regular, non-empty, readable
-    [[ -s "$base_dir/cs_supervise.py" && -r "$base_dir/cs_supervise.py" ]] || return 1
+    # Check cs_supervise.py: regular, non-empty, executable, readable
+    [[ -s "$base_dir/cs_supervise.py" && -x "$base_dir/cs_supervise.py" && -r "$base_dir/cs_supervise.py" ]] || return 1
     # Check rogue_dns_burst_v2.sh: regular, non-empty, executable, readable
     [[ -s "$base_dir/rogue_dns_burst_v2.sh" && -x "$base_dir/rogue_dns_burst_v2.sh" && -r "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1
     # Check T3 pair: catalog.py + iot_catalog.json in any of three layouts
@@ -556,6 +556,13 @@ copy_local_files() {
     chmod a+rx /usr/local/scripts/*.sh 2>/dev/null || true
     chmod a+rx /usr/local/scripts/*.py 2>/dev/null || true
     chmod a+rw "$log" "$debug" 2>/dev/null || true
+    # Verify required payload is present in /usr/local/scripts; if not, gate
+    # _copy_ok and do not clear update.pending so the next cycle retries.
+    if [[ "$_copy_ok" == true ]]; then
+        if ! _required_payload_present /usr/local/scripts; then
+            _copy_ok=false
+        fi
+    fi
     if [[ "$_copy_ok" == true ]]; then _burst_gate_end ok; return 0; fi
     _burst_gate_end
     return 1
@@ -1131,6 +1138,13 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                     && mv -f /usr/local/scripts/VERSION.new /usr/local/scripts/VERSION || _gh_ok=false
             fi
             chmod a+rx /usr/local/scripts/*.sh 2>/dev/null || true
+            if [[ "$_gh_ok" == true ]]; then
+                # Verify required payload is present in /usr/local/scripts;
+                # if not, gate _gh_ok and do not clear update.pending.
+                if ! _required_payload_present /usr/local/scripts; then
+                    _gh_ok=false
+                fi
+            fi
             if [[ "$_gh_ok" == true ]]; then
                 _burst_gate_end ok
                 echo "GitHub sync succeeded" | tee -a "$debug" "$log"
