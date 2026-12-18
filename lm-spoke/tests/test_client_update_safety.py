@@ -784,3 +784,152 @@ def test_api_reseed_requires_rogue_dns_burst_v2_sh():
     )
 
     shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_git_github_equal_branch_requires_live_payload():
+    """Equal branch: _required_payload_present /usr/local/scripts appears immediately before rm update.pending."""
+    src = UPDATE_SH
+    # Find the equal branch section
+    m = re.search(
+        r'elif \[\[ "\$_vcmp" == "equal" \]\]',
+        src,
+    )
+    assert m, "equal branch not found in update.sh"
+    # Grab the equal branch block (next ~2500 chars)
+    block = src[m.end():m.end()+2500]
+    # Assert _required_payload_present /usr/local/scripts is in the block
+    assert "_required_payload_present /usr/local/scripts" in block, (
+        "_required_payload_present /usr/local/scripts not found in equal branch"
+    )
+    # Assert the live check call appears before the rm update.pending in the block
+    live_idx = block.index("_required_payload_present /usr/local/scripts")
+    rm_idx = block.index("rm -f \"$_UPD_DIR/update.pending\"")
+    assert live_idx < rm_idx, (
+        "_required_payload_present /usr/local/scripts must appear before rm update.pending"
+    )
+
+
+def test_equal_branch_live_missing_worker_keeps_pending():
+    """Equal branch: live /usr/local/scripts missing worker keeps update.pending."""
+    tmp = Path("/tmp/test_equal_branch_live_missing")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    # Clone payload present (linux/ has all files)
+    (tmp / "linux").mkdir(exist_ok=True)
+    (tmp / "linux" / "cs_supervise.py").write_text("# supervisor\n")
+    (tmp / "linux" / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    (tmp / "linux" / "t3").mkdir(exist_ok=True)
+    (tmp / "linux" / "t3" / "catalog.py").write_text("# catalog\n")
+    (tmp / "linux" / "t3" / "iot_catalog.json").write_text("{}\n")
+    (tmp / "update.pending").write_text("pending\n")
+    # Live dir /usr/local/scripts does NOT have required files
+    live = tmp / "live"
+    live.mkdir(exist_ok=True)
+    # (no files in live)
+
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        '_UPD_DIR="' + str(tmp) + '"\n'
+        # _required_payload_present inline
+        '_required_payload_present() {\n'
+        '    local base_dir="$1"\n'
+        '    [[ -f "$base_dir/cs_supervise.py" ]] || return 1\n'
+        '    [[ -f "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1\n'
+        '    local _t3_layout\n'
+        '    for _t3_layout in "$base_dir/t3" "$base_dir" "$base_dir/linux"; do\n'
+        '        if [[ -f "$_t3_layout/catalog.py" && -f "$_t3_layout/iot_catalog.json" ]]; then\n'
+        '            return 0\n'
+        '        fi\n'
+        '    done\n'
+        '    return 1\n'
+        '}\n'
+        # Clone payload check (linux/ complete)
+        '_payload_ok=false\n'
+        'if _required_payload_present "linux"; then\n'
+        '    _payload_ok=true\n'
+        'fi\n'
+        # Live payload check (live/ missing)
+        '_live_ok=false\n'
+        'if _required_payload_present "live"; then\n'
+        '    _live_ok=true\n'
+        'fi\n'
+        # Both must be true to rm pending
+        'if [[ "$_payload_ok" == true && "$_live_ok" == true ]]; then\n'
+        '    rm -f "$_UPD_DIR/update.pending" 2>/dev/null\n'
+        'else\n'
+        '    echo "payload_missing"\n'
+        '    touch "$_UPD_DIR/update.pending" 2>/dev/null || true\n'
+        'fi\n'
+        'echo "pending_exists=$([ -f "$_UPD_DIR/update.pending" ] && echo true || echo false)"\n'
+    )
+    res = _run(script, tmp)
+    assert "pending_exists=true" in res.stdout, (
+        f"expected pending kept when live payload missing, got: {res.stdout}"
+    )
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_equal_branch_live_complete_clears_pending():
+    """Equal branch: live /usr/local/scripts complete clears update.pending."""
+    tmp = Path("/tmp/test_equal_branch_live_complete")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    # Clone payload present (linux/ has all files)
+    (tmp / "linux").mkdir(exist_ok=True)
+    (tmp / "linux" / "cs_supervise.py").write_text("# supervisor\n")
+    (tmp / "linux" / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    (tmp / "linux" / "t3").mkdir(exist_ok=True)
+    (tmp / "linux" / "t3" / "catalog.py").write_text("# catalog\n")
+    (tmp / "linux" / "t3" / "iot_catalog.json").write_text("{}\n")
+    (tmp / "update.pending").write_text("pending\n")
+    # Live dir /usr/local/scripts IS complete
+    live = tmp / "live"
+    live.mkdir(exist_ok=True)
+    (live / "cs_supervise.py").write_text("# supervisor\n")
+    (live / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    (live / "t3").mkdir(exist_ok=True)
+    (live / "t3" / "catalog.py").write_text("# catalog\n")
+    (live / "t3" / "iot_catalog.json").write_text("{}\n")
+
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        '_UPD_DIR="' + str(tmp) + '"\n'
+        # _required_payload_present inline
+        '_required_payload_present() {\n'
+        '    local base_dir="$1"\n'
+        '    [[ -f "$base_dir/cs_supervise.py" ]] || return 1\n'
+        '    [[ -f "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1\n'
+        '    local _t3_layout\n'
+        '    for _t3_layout in "$base_dir/t3" "$base_dir" "$base_dir/linux"; do\n'
+        '        if [[ -f "$_t3_layout/catalog.py" && -f "$_t3_layout/iot_catalog.json" ]]; then\n'
+        '            return 0\n'
+        '        fi\n'
+        '    done\n'
+        '    return 1\n'
+        '}\n'
+        # Clone payload check (linux/ complete)
+        '_payload_ok=false\n'
+        'if _required_payload_present "linux"; then\n'
+        '    _payload_ok=true\n'
+        'fi\n'
+        # Live payload check (live/ complete)
+        '_live_ok=false\n'
+        'if _required_payload_present "live"; then\n'
+        '    _live_ok=true\n'
+        'fi\n'
+        # Both must be true to rm pending
+        'if [[ "$_payload_ok" == true && "$_live_ok" == true ]]; then\n'
+        '    rm -f "$_UPD_DIR/update.pending" 2>/dev/null\n'
+        'else\n'
+        '    echo "payload_missing"\n'
+        '    touch "$_UPD_DIR/update.pending" 2>/dev/null || true\n'
+        'fi\n'
+        'echo "pending_exists=$([ -f "$_UPD_DIR/update.pending" ] && echo true || echo false)"\n'
+    )
+    res = _run(script, tmp)
+    assert "pending_exists=false" in res.stdout, (
+        f"expected pending cleared when live payload complete, got: {res.stdout}"
+    )
+    shutil.rmtree(tmp, ignore_errors=True)

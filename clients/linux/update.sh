@@ -1007,7 +1007,12 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                     _payload_ok=true
                 fi
             fi
-            if [[ "$_payload_ok" == true ]]; then
+            # Additionally check live /usr/local/scripts payload before clearing pending.
+            _live_ok=false
+            if _required_payload_present /usr/local/scripts; then
+                _live_ok=true
+            fi
+            if [[ "$_payload_ok" == true && "$_live_ok" == true ]]; then
                 rm -f "$_UPD_DIR/update.pending" 2>/dev/null
             else
                 echo "WARNING: required payload missing — keeping update.pending" | tee -a "$debug" "$log"
