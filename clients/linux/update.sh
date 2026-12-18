@@ -260,6 +260,37 @@ _safe_script_name() {
 }
 
 #------------------------------------------------------------
+# Verify required payload files exist in a base directory.
+#
+# Checks:
+#   $base_dir/cs_supervise.py
+#   $base_dir/rogue_dns_burst_v2.sh
+#   T3 pair at one of: $base_dir/t3/, $base_dir/, $base_dir/linux/
+#     (catalog.py + iot_catalog.json)
+#
+# Usage:
+#   Live deployment:  _required_payload_present /usr/local/scripts
+#   Web/cache tier:   _required_payload_present /usr/local/scripts
+#   GitHub clone:     _required_payload_present "$PWD"
+#                       (checks $PWD/t3, $PWD, $PWD/linux for T3;
+#                        $PWD/linux/cs_supervise.py, $PWD/linux/rogue_dns_burst_v2.sh)
+#------------------------------------------------------------
+_required_payload_present() {
+    local base_dir="$1"
+    # Check required payload files in base_dir
+    [[ -f "$base_dir/cs_supervise.py" ]] || return 1
+    [[ -f "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1
+    # Check T3 pair: catalog.py + iot_catalog.json in any of three layouts
+    local _t3_layout
+    for _t3_layout in "$base_dir/t3" "$base_dir" "$base_dir/linux"; do
+        if [[ -f "$_t3_layout/catalog.py" && -f "$_t3_layout/iot_catalog.json" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+#------------------------------------------------------------
 # Suppress duplicate nm-applet tray icon.
 # linux/nm-applet.desktop (Hidden=true) is distributed to ~/.config/autostart/
 # by the API/GitHub sync, overriding the system /etc/xdg/autostart/nm-applet.desktop.
@@ -649,7 +680,11 @@ if [[ "$web_server" == "on" && -n "$server_url" ]]; then
             echo "remote VERSION empty — skipping sync" | tee -a "$debug" "$log"
         elif [[ "$_decision" == "same" ]]; then
             echo "Already up to date (v$local_ver) — checking for config changes..." | tee -a "$debug" "$log"
-            rm -f "$_UPD_DIR/update.pending" 2>/dev/null   # scripts already current
+            # Only clear update.pending if the required payload is present.
+            # If payload is missing, keep pending and still fetch config.
+            if _required_payload_present /usr/local/scripts; then
+                rm -f "$_UPD_DIR/update.pending" 2>/dev/null   # scripts already current
+            fi
             # Scripts are current, but simulation.conf may have changed independently.
             # Always fetch and apply it so kill_switch / other config tweaks propagate
             # without requiring a full script version bump.
@@ -941,7 +976,11 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
             # kill_switch propagate without requiring a script version bump.
             [[ -f "configs/simulation.conf" ]]     && cp --remove-destination "configs/simulation.conf"     /usr/local/scripts/simulation.conf
             [[ -f "configs/user-overrides.conf" ]]  && cp --remove-destination "configs/user-overrides.conf"  /usr/local/scripts/user-overrides.conf
-            rm -f "$_UPD_DIR/update.pending" 2>/dev/null   # scripts already current
+            # Only clear update.pending if the required payload is present.
+            # If payload is missing, keep pending and still apply config.
+            if _required_payload_present "linux" ".."; then
+                rm -f "$_UPD_DIR/update.pending" 2>/dev/null   # scripts already current
+            fi
             source_found=true
         elif ! _burst_gate_begin; then
             # Scripts wait; config (kill switch, overrides) never does.

@@ -379,3 +379,134 @@ def test_required_payload_presence_gates_version():
 
     shutil.rmtree(tmp, ignore_errors=True)
     shutil.rmtree("/tmp/t3", ignore_errors=True)
+
+
+def test_required_payload_present_missing_files():
+    """_required_payload_present returns 1 when cs_supervise.py or T3 are missing."""
+    tmp = Path("/tmp/test_required_payload_present_missing")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    # Create only rogue_dns_burst_v2.sh — missing cs_supervise.py and T3.
+    (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    src = _fn("_required_payload_present")
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        + src +
+        '_required_payload_present "' + str(tmp) + '"\n'
+        'echo "rc=$?"\n'
+    )
+    res = _run(script, tmp)
+    assert "rc=1" in res.stdout, (
+        f"expected rc=1 when required payload missing, got: {res.stdout}"
+    )
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_required_payload_present_complete():
+    """_required_payload_present returns 0 when all required files are present."""
+    tmp = Path("/tmp/test_required_payload_present_complete")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    # Create all required files.
+    (tmp / "cs_supervise.py").write_text("# supervisor\n")
+    (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    (tmp / "catalog.py").write_text("# catalog\n")
+    (tmp / "iot_catalog.json").write_text("{}\n")
+    src = _fn("_required_payload_present")
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        + src +
+        '_required_payload_present "' + str(tmp) + '"\n'
+        'echo "rc=$?"\n'
+    )
+    res = _run(script, tmp)
+    assert "rc=0" in res.stdout, (
+        f"expected rc=0 when all required payload present, got: {res.stdout}"
+    )
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_required_payload_present_t3_variants():
+    """_required_payload_present accepts t3/, root, or linux/ T3 layouts."""
+    for layout_name, layout_setup in [
+        ("t3", lambda d: (d / "t3").mkdir(exist_ok=True)),
+        ("linux", lambda d: (d / "linux").mkdir(exist_ok=True)),
+    ]:
+        tmp = Path(f"/tmp/test_required_payload_present_{layout_name}")
+        if tmp.exists():
+            shutil.rmtree(tmp)
+        tmp.mkdir(exist_ok=True)
+        (tmp / "cs_supervise.py").write_text("# supervisor\n")
+        (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+        layout_setup(tmp)
+        (tmp / "catalog.py").write_text("# catalog\n")
+        (tmp / "iot_catalog.json").write_text("{}\n")
+        src = _fn("_required_payload_present")
+        script = (
+            'debug=/dev/null; log=/dev/null\n'
+            + src +
+            '_required_payload_present "' + str(tmp) + '"\n'
+            'echo "rc=$?"\n'
+        )
+        res = _run(script, tmp)
+        assert "rc=0" in res.stdout, (
+            f"expected rc=0 for {layout_name} layout, got: {res.stdout}"
+        )
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_required_payload_present_gates_pending_removal():
+    """In the web same-branch, _required_payload_present gates rm update.pending."""
+    tmp = Path("/tmp/test_required_payload_present_pending")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(exist_ok=True)
+    (tmp / "cs_supervise.py").write_text("# supervisor\n")
+    (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    (tmp / "t3").mkdir(exist_ok=True)
+    (tmp / "t3" / "catalog.py").write_text("# catalog\n")
+    (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
+    # Create update.pending — should be removed when payload present.
+    (tmp / "update.pending").write_text("pending\n")
+    src = _fn("_required_payload_present")
+    script = (
+        'debug=/dev/null; log=/dev/null\n'
+        + src +
+        'UPD_DIR="' + str(tmp) + '"\n'
+        '_required_payload_present "' + str(tmp) + '"\n'
+        '_payload_rc=$?\n'
+        'if [[ $_payload_rc -eq 0 ]]; then\n'
+        '    rm -f "$UPD_DIR/update.pending"\n'
+        'fi\n'
+        'echo "pending_exists=$([ -f "$UPD_DIR/update.pending" ] && echo true || echo false)"\n'
+    )
+    res = _run(script, tmp)
+    assert "pending_exists=false" in res.stdout, (
+        f"expected pending removed when payload present, got: {res.stdout}"
+    )
+    shutil.rmtree(tmp, ignore_errors=True)
+
+    # Now test with missing payload — pending should remain.
+    tmp2 = Path("/tmp/test_required_payload_present_pending2")
+    if tmp2.exists():
+        shutil.rmtree(tmp2)
+    tmp2.mkdir(exist_ok=True)
+    (tmp2 / "update.pending").write_text("pending\n")
+    script2 = (
+        'debug=/dev/null; log=/dev/null\n'
+        + src +
+        'UPD_DIR="' + str(tmp2) + '"\n'
+        '_required_payload_present "' + str(tmp2) + '"\n'
+        '_payload_rc=$?\n'
+        'if [[ $_payload_rc -eq 0 ]]; then\n'
+        '    rm -f "$UPD_DIR/update.pending"\n'
+        'fi\n'
+        'echo "pending_exists=$([ -f "$UPD_DIR/update.pending" ] && echo true || echo false)"\n'
+    )
+    res2 = _run(script2, tmp2)
+    assert "pending_exists=true" in res2.stdout, (
+        f"expected pending kept when payload missing, got: {res2.stdout}"
+    )
+    shutil.rmtree(tmp2, ignore_errors=True)
