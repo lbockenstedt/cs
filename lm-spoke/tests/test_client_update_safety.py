@@ -521,8 +521,16 @@ def test_required_payload_present_gates_pending_removal():
     shutil.rmtree(tmp2, ignore_errors=True)
 
 
+def test_required_payload_present_call_site_modes():
+    """Only the GitHub clone check uses source_clone; live /usr/local/scripts checks stay strict."""
+    calls = re.findall(r"_required_payload_present (\S+)(?: (\w+))?; then", UPDATE_SH)
+    assert ('"linux"', "source_clone") in calls
+    live = [mode for base, mode in calls if base == "/usr/local/scripts"]
+    assert live and all(mode == "" for mode in live), calls
+
+
 def test_required_payload_present_rejects_empty_and_unexecutable():
-    """_required_payload_present returns 1 for empty cs_supervise.py, empty worker, missing T3, directory base, zero catalog.py, empty iot_catalog.json; returns 0 for valid pair with non-exec (0644) worker."""
+    """_required_payload_present returns 1 for empty cs_supervise.py, empty worker, non-exec (0644) scripts in default/live mode, missing T3, directory base, zero catalog.py, empty iot_catalog.json; source_clone mode accepts 0644 scripts."""
     # --- helper returns 1: empty cs_supervise.py ---
     tmp = Path("/tmp/test_required_payload_present_reject_empty_supervise")
     if tmp.exists():
@@ -570,27 +578,54 @@ def test_required_payload_present_rejects_empty_and_unexecutable():
     )
     shutil.rmtree(tmp, ignore_errors=True)
 
-    # --- helper returns 0: non-exec (0644) worker is accepted ---
-    tmp = Path("/tmp/test_required_payload_present_accept_noexec_worker")
+    # --- default/live mode rejects a 0644 script; source_clone accepts it ---
+    for noexec in ("cs_supervise.py", "rogue_dns_burst_v2.sh"):
+        tmp = Path("/tmp/test_required_payload_present_noexec_" + noexec)
+        if tmp.exists():
+            shutil.rmtree(tmp)
+        tmp.mkdir(exist_ok=True)
+        for name in ("cs_supervise.py", "rogue_dns_burst_v2.sh"):
+            (tmp / name).write_text("# script\n")
+            os.chmod(tmp / name, 0o644 if name == noexec else 0o755)
+        (tmp / "t3").mkdir(exist_ok=True)
+        (tmp / "t3" / "catalog.py").write_text("# catalog\n")
+        (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
+        script = (
+            'debug=/dev/null; log=/dev/null\n'
+            + src +
+            '_required_payload_present "' + str(tmp) + '"\n'
+            'echo "live_rc=$?"\n'
+            '_required_payload_present "' + str(tmp) + '" source_clone\n'
+            'echo "clone_rc=$?"\n'
+        )
+        res = _run(script, tmp)
+        assert "live_rc=1" in res.stdout, (
+            f"expected live rc=1 for 0644 {noexec}, got: {res.stdout}"
+        )
+        assert "clone_rc=0" in res.stdout, (
+            f"expected source_clone rc=0 for 0644 {noexec}, got: {res.stdout}"
+        )
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # --- source_clone still rejects an empty script ---
+    tmp = Path("/tmp/test_required_payload_present_clone_empty")
     if tmp.exists():
         shutil.rmtree(tmp)
     tmp.mkdir(exist_ok=True)
     (tmp / "cs_supervise.py").write_text("# supervisor\n")
-    os.chmod(tmp / "cs_supervise.py", 0o644)
-    (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
-    os.chmod(tmp / "rogue_dns_burst_v2.sh", 0o644)
+    (tmp / "rogue_dns_burst_v2.sh").write_text("")
     (tmp / "t3").mkdir(exist_ok=True)
     (tmp / "t3" / "catalog.py").write_text("# catalog\n")
     (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
     script = (
         'debug=/dev/null; log=/dev/null\n'
         + src +
-        '_required_payload_present "' + str(tmp) + '"\n'
+        '_required_payload_present "' + str(tmp) + '" source_clone\n'
         'echo "rc=$?"\n'
     )
     res = _run(script, tmp)
-    assert "rc=0" in res.stdout, (
-        f"expected rc=0 for non-exec (0644) scripts, got: {res.stdout}"
+    assert "rc=1" in res.stdout, (
+        f"expected source_clone rc=1 for empty worker, got: {res.stdout}"
     )
     shutil.rmtree(tmp, ignore_errors=True)
 

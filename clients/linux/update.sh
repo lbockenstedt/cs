@@ -263,24 +263,29 @@ _safe_script_name() {
 # Verify required payload files exist in a base directory.
 #
 # Checks:
-#   $base_dir/cs_supervise.py    — regular, non-empty, readable
-#   $base_dir/rogue_dns_burst_v2.sh — regular, non-empty, readable
+#   $base_dir/cs_supervise.py    — regular, non-empty, readable, executable
+#   $base_dir/rogue_dns_burst_v2.sh — regular, non-empty, readable, executable
+#     (executable is skipped when $2 is "source_clone": a git clone may not
+#      carry +x; the deployed copies are chmod'ed and then checked live)
 #   T3 pair at one of: $base_dir/t3/, $base_dir/, $base_dir/linux/
 #     (catalog.py + iot_catalog.json, both regular, readable, non-empty)
 #
 # Usage:
 #   Live deployment:  _required_payload_present /usr/local/scripts
 #   Web/cache tier:   _required_payload_present /usr/local/scripts
-#   GitHub clone:     _required_payload_present "$PWD"
-#                       (checks $PWD/t3, $PWD, $PWD/linux for T3;
-#                        $PWD/linux/cs_supervise.py, $PWD/linux/rogue_dns_burst_v2.sh)
+#   GitHub clone:     _required_payload_present "linux" source_clone
+#                       (run from the clone root: checks linux/cs_supervise.py,
+#                        linux/rogue_dns_burst_v2.sh, and linux/t3, linux,
+#                        linux/linux for T3)
 #------------------------------------------------------------
 _required_payload_present() {
-    local base_dir="$1"
-    # Check cs_supervise.py: regular, non-empty, readable
-    [[ -f "$base_dir/cs_supervise.py" && -s "$base_dir/cs_supervise.py" && -r "$base_dir/cs_supervise.py" ]] || return 1
-    # Check rogue_dns_burst_v2.sh: regular, non-empty, readable
-    [[ -f "$base_dir/rogue_dns_burst_v2.sh" && -s "$base_dir/rogue_dns_burst_v2.sh" && -r "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1
+    local base_dir="$1" mode="${2:-live}" _script
+    # Check cs_supervise.py and rogue_dns_burst_v2.sh: regular, non-empty,
+    # readable, and executable unless validating a source clone.
+    for _script in cs_supervise.py rogue_dns_burst_v2.sh; do
+        [[ -f "$base_dir/$_script" && -s "$base_dir/$_script" && -r "$base_dir/$_script" ]] || return 1
+        [[ "$mode" == source_clone || -x "$base_dir/$_script" ]] || return 1
+    done
     # Check T3 pair: catalog.py + iot_catalog.json in any of three layouts
     local _t3_layout
     for _t3_layout in "$base_dir/t3" "$base_dir" "$base_dir/linux"; do
@@ -999,7 +1004,7 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
             # If payload is missing, keep pending and still apply config.
             # Try the complete payload first (linux/ cs/worker + T3 pair).
             _payload_ok=false
-            if _required_payload_present "linux"; then
+            if _required_payload_present "linux" source_clone; then
                 _payload_ok=true
             fi
             # If complete payload is missing, fall back to the sibling t3
