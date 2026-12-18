@@ -261,6 +261,8 @@ _safe_script_name() {
 
 #------------------------------------------------------------
 # Verify required payload files exist in a base directory.
+# Every required file must be a regular file and not a symlink (-f alone
+# follows links, so -L is rejected explicitly).
 #
 # Checks:
 #   $base_dir/cs_supervise.py    — regular, non-empty, readable, executable
@@ -283,14 +285,15 @@ _required_payload_present() {
     # Check cs_supervise.py and rogue_dns_burst_v2.sh: regular, non-empty,
     # readable, and executable unless validating a source clone.
     for _script in cs_supervise.py rogue_dns_burst_v2.sh; do
+        [[ ! -L "$base_dir/$_script" ]] || return 1
         [[ -f "$base_dir/$_script" && -s "$base_dir/$_script" && -r "$base_dir/$_script" ]] || return 1
         [[ "$mode" == source_clone || -x "$base_dir/$_script" ]] || return 1
     done
     # Check T3 pair: catalog.py + iot_catalog.json in any of three layouts
     local _t3_layout
     for _t3_layout in "$base_dir/t3" "$base_dir" "$base_dir/linux"; do
-        if [[ -f "$_t3_layout/catalog.py" && -s "$_t3_layout/catalog.py" && -r "$_t3_layout/catalog.py" && \
-              -f "$_t3_layout/iot_catalog.json" && -s "$_t3_layout/iot_catalog.json" && -r "$_t3_layout/iot_catalog.json" ]]; then
+        if [[ ! -L "$_t3_layout/catalog.py" && -f "$_t3_layout/catalog.py" && -s "$_t3_layout/catalog.py" && -r "$_t3_layout/catalog.py" && \
+              ! -L "$_t3_layout/iot_catalog.json" && -f "$_t3_layout/iot_catalog.json" && -s "$_t3_layout/iot_catalog.json" && -r "$_t3_layout/iot_catalog.json" ]]; then
             return 0
         fi
     done

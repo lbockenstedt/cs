@@ -796,6 +796,45 @@ def test_required_payload_present_rejects_empty_and_unexecutable():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_required_payload_present_rejects_symlinks():
+    """_required_payload_present rejects symlinked scripts and T3 files in live and source_clone modes."""
+    src = _fn("_required_payload_present")
+    # Each case replaces one real file with a symlink to a valid target.
+    for victim in ("cs_supervise.py", "rogue_dns_burst_v2.sh",
+                   "catalog.py", "iot_catalog.json"):
+        tmp = Path("/tmp/test_required_payload_present_symlink_" + victim)
+        if tmp.exists():
+            shutil.rmtree(tmp)
+        tmp.mkdir(exist_ok=True)
+        (tmp / "t3").mkdir()
+        (tmp / "target").write_text("# target\n")
+        os.chmod(tmp / "target", 0o755)
+        paths = {
+            "cs_supervise.py": tmp / "cs_supervise.py",
+            "rogue_dns_burst_v2.sh": tmp / "rogue_dns_burst_v2.sh",
+            "catalog.py": tmp / "t3" / "catalog.py",
+            "iot_catalog.json": tmp / "t3" / "iot_catalog.json",
+        }
+        for name, path in paths.items():
+            if name == victim:
+                path.symlink_to(tmp / "target")
+            else:
+                path.write_text("# real\n")
+                os.chmod(path, 0o755)
+        script = (
+            'debug=/dev/null; log=/dev/null\n'
+            + src +
+            '_required_payload_present "' + str(tmp) + '"\n'
+            'echo "live_rc=$?"\n'
+            '_required_payload_present "' + str(tmp) + '" source_clone\n'
+            'echo "clone_rc=$?"\n'
+        )
+        res = _run(script, tmp)
+        assert "live_rc=1" in res.stdout, f"live accepted symlinked {victim}: {res.stdout}"
+        assert "clone_rc=1" in res.stdout, f"source_clone accepted symlinked {victim}: {res.stdout}"
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_source_ordering_live_gate_before_rm():
     """In update.sh source, _required_payload_present call appears before rm update.pending in the live gate block."""
     src = UPDATE_SH
