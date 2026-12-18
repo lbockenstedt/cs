@@ -1081,6 +1081,7 @@ if [[ "$source_found" == false && "$github_repo" == "on" ]]; then
                 for _f in "${py_files[@]}"; do
                     cp --remove-destination "$_f" /usr/local/scripts/ || _gh_ok=false
                 done
+                chmod a+rx /usr/local/scripts/*.py 2>/dev/null || true
                 cd ..
                 # Required: cs_supervise.py and rogue_dns_burst_v2.sh must be
                 # present in linux/ before deployment; missing files gate.

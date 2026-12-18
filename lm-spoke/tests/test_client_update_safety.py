@@ -953,12 +953,11 @@ def test_equal_github_sibling_t3_layout_accepted_and_missing_keeps_pending():
             # _required_payload_present inline
             '_required_payload_present() {\n'
             '    local base_dir="$1"\n'
-            '    [[ -s "$base_dir/cs_supervise.py" && -x "$base_dir/cs_supervise.py" && -r "$base_dir/cs_supervise.py" ]] || return 1\n'
-            '    [[ -s "$base_dir/rogue_dns_burst_v2.sh" && -x "$base_dir/rogue_dns_burst_v2.sh" && -r "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1\n'
+            '    [[ -f "$base_dir/cs_supervise.py" && -s "$base_dir/cs_supervise.py" && -r "$base_dir/cs_supervise.py" && -x "$base_dir/cs_supervise.py" ]] || return 1\n'
+            '    [[ -f "$base_dir/rogue_dns_burst_v2.sh" && -s "$base_dir/rogue_dns_burst_v2.sh" && -r "$base_dir/rogue_dns_burst_v2.sh" && -x "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1\n'
             '    local _t3_layout\n'
             '    for _t3_layout in "$base_dir/t3" "$base_dir" "$base_dir/linux"; do\n'
-            '        if [[ -s "$_t3_layout/catalog.py" && -r "$_t3_layout/catalog.py" && \\'
-            '              -f "$_t3_layout/iot_catalog.json" && -s "$_t3_layout/iot_catalog.json" && -r "$_t3_layout/iot_catalog.json" ]]; then\n'
+            '        if [[ -f "$_t3_layout/catalog.py" && -s "$_t3_layout/catalog.py" && -r "$_t3_layout/catalog.py" && -f "$_t3_layout/iot_catalog.json" && -s "$_t3_layout/iot_catalog.json" && -r "$_t3_layout/iot_catalog.json" ]]; then\n'
             '            return 0\n'
             '        fi\n'
             '    done\n'
@@ -1131,11 +1130,11 @@ def test_equal_branch_live_missing_worker_keeps_pending():
         # _required_payload_present inline
         '_required_payload_present() {\n'
         '    local base_dir="$1"\n'
-        '    [[ -f "$base_dir/cs_supervise.py" ]] || return 1\n'
-        '    [[ -f "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1\n'
+        '    [[ -f "$base_dir/cs_supervise.py" && -s "$base_dir/cs_supervise.py" && -r "$base_dir/cs_supervise.py" && -x "$base_dir/cs_supervise.py" ]] || return 1\n'
+        '    [[ -f "$base_dir/rogue_dns_burst_v2.sh" && -s "$base_dir/rogue_dns_burst_v2.sh" && -r "$base_dir/rogue_dns_burst_v2.sh" && -x "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1\n'
         '    local _t3_layout\n'
         '    for _t3_layout in "$base_dir/t3" "$base_dir" "$base_dir/linux"; do\n'
-        '        if [[ -f "$_t3_layout/catalog.py" && -f "$_t3_layout/iot_catalog.json" ]]; then\n'
+        '        if [[ -f "$_t3_layout/catalog.py" && -s "$_t3_layout/catalog.py" && -r "$_t3_layout/catalog.py" && -f "$_t3_layout/iot_catalog.json" && -s "$_t3_layout/iot_catalog.json" && -r "$_t3_layout/iot_catalog.json" ]]; then\n'
         '            return 0\n'
         '        fi\n'
         '    done\n'
@@ -1183,6 +1182,7 @@ def test_required_payload_present_rejects_directory_path():
     (tmp / "t3").mkdir(exist_ok=True)
     (tmp / "t3" / "catalog.py").write_text("# catalog\n")
     (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
+    src = _fn("_required_payload_present")
     script = (
         'debug=/dev/null; log=/dev/null\n'
         + src +
@@ -1196,6 +1196,43 @@ def test_required_payload_present_rejects_directory_path():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_github_chmod_py_before_live_payload_check():
+    """GitHub fallback: chmod a+rx *.py runs before _required_payload_present call.
+
+    Verify the update.sh source has the py chmod between the py_files copy loop
+    and the _required_payload_present invocation, so cs_supervise.py is executable
+    when the live helper checks it.
+    """
+    with open("clients/linux/update.sh") as f:
+        content = f.read()
+    # Find the TIER 3 — GitHub section and the SMB share section
+    gh_start = content.find("# TIER 3 — GitHub")
+    smb_section = content.find("# TIER 4 — SMB Share")
+    assert gh_start != -1 and smb_section != -1, "Could not locate GitHub fallback section"
+    gh_section = content[gh_start:smb_section]
+    # Look for the chmod a+rx /usr/local/scripts/*.py line that appears after
+    # the py_files copy loop (not the earlier one in copy_local_files)
+    # It must appear before the _required_payload_present /usr/local/scripts call
+    py_chmod_pos = gh_section.rfind("chmod a+rx /usr/local/scripts/*.py")
+    payload_call_pos = gh_section.rfind("_required_payload_present /usr/local/scripts")
+    assert py_chmod_pos != -1, "GitHub fallback must chmod *.py after copying py_files"
+    assert payload_call_pos != -1, "GitHub fallback must call _required_payload_present"
+    assert py_chmod_pos < payload_call_pos, (
+        "chmod *.py must occur before _required_payload_present call"
+    )
+
+
+def test_directory_path_test_defined_once():
+    """Ensure test_required_payload_present_rejects_directory_path is defined exactly once."""
+    with open("lm-spoke/tests/test_client_update_safety.py") as f:
+        lines = f.readlines()
+    # Count def lines (not string literals inside other functions)
+    count = sum(1 for line in lines if line.strip().startswith("def test_required_payload_present_rejects_directory_path()"))
+    assert count == 1, (
+        f"test_required_payload_present_rejects_directory_path should be defined exactly once, found {count}"
+    )
+
+
 def test_equal_branch_live_complete_clears_pending():
     """Equal branch: live /usr/local/scripts complete clears update.pending."""
     tmp = Path("/tmp/test_equal_branch_live_complete")
@@ -1206,6 +1243,8 @@ def test_equal_branch_live_complete_clears_pending():
     (tmp / "linux").mkdir(exist_ok=True)
     (tmp / "linux" / "cs_supervise.py").write_text("# supervisor\n")
     (tmp / "linux" / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    os.chmod(tmp / "linux" / "cs_supervise.py", 0o755)
+    os.chmod(tmp / "linux" / "rogue_dns_burst_v2.sh", 0o755)
     (tmp / "linux" / "t3").mkdir(exist_ok=True)
     (tmp / "linux" / "t3" / "catalog.py").write_text("# catalog\n")
     (tmp / "linux" / "t3" / "iot_catalog.json").write_text("{}\n")
@@ -1215,6 +1254,8 @@ def test_equal_branch_live_complete_clears_pending():
     live.mkdir(exist_ok=True)
     (live / "cs_supervise.py").write_text("# supervisor\n")
     (live / "rogue_dns_burst_v2.sh").write_text("# worker\n")
+    os.chmod(live / "cs_supervise.py", 0o755)
+    os.chmod(live / "rogue_dns_burst_v2.sh", 0o755)
     (live / "t3").mkdir(exist_ok=True)
     (live / "t3" / "catalog.py").write_text("# catalog\n")
     (live / "t3" / "iot_catalog.json").write_text("{}\n")
@@ -1225,11 +1266,11 @@ def test_equal_branch_live_complete_clears_pending():
         # _required_payload_present inline
         '_required_payload_present() {\n'
         '    local base_dir="$1"\n'
-        '    [[ -f "$base_dir/cs_supervise.py" ]] || return 1\n'
-        '    [[ -f "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1\n'
+        '    [[ -f "$base_dir/cs_supervise.py" && -s "$base_dir/cs_supervise.py" && -r "$base_dir/cs_supervise.py" && -x "$base_dir/cs_supervise.py" ]] || return 1\n'
+        '    [[ -f "$base_dir/rogue_dns_burst_v2.sh" && -s "$base_dir/rogue_dns_burst_v2.sh" && -r "$base_dir/rogue_dns_burst_v2.sh" && -x "$base_dir/rogue_dns_burst_v2.sh" ]] || return 1\n'
         '    local _t3_layout\n'
         '    for _t3_layout in "$base_dir/t3" "$base_dir" "$base_dir/linux"; do\n'
-        '        if [[ -f "$_t3_layout/catalog.py" && -f "$_t3_layout/iot_catalog.json" ]]; then\n'
+        '        if [[ -f "$_t3_layout/catalog.py" && -s "$_t3_layout/catalog.py" && -r "$_t3_layout/catalog.py" && -f "$_t3_layout/iot_catalog.json" && -s "$_t3_layout/iot_catalog.json" && -r "$_t3_layout/iot_catalog.json" ]]; then\n'
         '            return 0\n'
         '        fi\n'
         '    done\n'
@@ -1257,33 +1298,6 @@ def test_equal_branch_live_complete_clears_pending():
     res = _run(script, tmp)
     assert "pending_exists=false" in res.stdout, (
         f"expected pending cleared when live payload complete, got: {res.stdout}"
-    )
-    shutil.rmtree(tmp, ignore_errors=True)
-
-
-# --- Directory path case: base_dir is a directory (not a file) ---
-def test_required_payload_present_rejects_directory_path():
-    """_required_payload_present returns 1 when base_dir is a directory (cs_supervise.py path resolves to directory)."""
-    tmp = Path("/tmp/test_required_payload_present_reject_dir_path")
-    if tmp.exists():
-        shutil.rmtree(tmp)
-    tmp.mkdir(exist_ok=True)
-    (tmp / "cs_supervise.py").mkdir(exist_ok=True)
-    (tmp / "rogue_dns_burst_v2.sh").write_text("# worker\n")
-    os.chmod(tmp / "rogue_dns_burst_v2.sh", 0o755)
-    (tmp / "t3").mkdir(exist_ok=True)
-    (tmp / "t3" / "catalog.py").write_text("# catalog\n")
-    (tmp / "t3" / "iot_catalog.json").write_text("{}\n")
-    src = _fn("_required_payload_present")
-    script = (
-        'debug=/dev/null; log=/dev/null\n'
-        + src +
-        '_required_payload_present "' + str(tmp) + '"\n'
-        'echo "rc=$?"\n'
-    )
-    res = _run(script, tmp)
-    assert "rc=1" in res.stdout, (
-        f"expected rc=1 for directory path (cs_supervise.py is dir), got: {res.stdout}"
     )
     shutil.rmtree(tmp, ignore_errors=True)
 
