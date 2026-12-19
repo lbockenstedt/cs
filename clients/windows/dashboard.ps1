@@ -191,7 +191,7 @@ while ($true) {
     # Effective PHY after overrides, the same resolver simulation.ps1 and startup.ps1 use.
     $config.sim_phy = Get-EffectiveSimPhy -Current $config.sim_phy
 
-    $wifiAdapter = Get-WlanAdapter
+    $simAdapter = Select-SimAdapter -Media $config.sim_phy
 
     Clear-Host
     Write-Host '            SIMULATION DASHBOARD (LIVE)              '
@@ -205,7 +205,7 @@ while ($true) {
     Write-Host "Site: $($config.wsite) || Site Based SSID: $($config.site_based_ssid)"
     Write-Host "Phy: $($config.sim_phy)"
     Write-Host "VH Server: $($config.vh_server)"
-    Write-Host "Adapter: $(if ($wifiAdapter) { $wifiAdapter } else { 'N/A' })"
+    Write-Host "Adapter: $(if ($simAdapter) { $simAdapter } else { 'N/A' })"
 
     foreach ($label in @(
         @{ Name = 'Kill Switch'; Value = $config.kill_switch },
