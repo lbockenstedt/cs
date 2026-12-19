@@ -1687,13 +1687,15 @@ chmod 600 "$LM_DIR/cs/.env"
 # panel can only say "NOT serving" and the operator is back to ssh + dmesg — the
 # exact loop this panel exists to remove. Read-only: CAP_SYSLOG grants klogctl
 # reads, not writes, and does not bypass file permissions.
-CAP_LINES=""
+# Bound sudo's identity switch and audit record as on the hub. Never grant
+# these capabilities to the non-root Python process via AmbientCapabilities.
+SUDO_CAPS="CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_AUDIT_WRITE"
 if [ "$CS_AGENT_LISTENER" = "1" ]; then
     CAP_LINES="AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SYSLOG
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SYSLOG"
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SYSLOG $SUDO_CAPS"
 else
     CAP_LINES="AmbientCapabilities=CAP_SYSLOG
-CapabilityBoundingSet=CAP_SYSLOG"
+CapabilityBoundingSet=CAP_SYSLOG $SUDO_CAPS"
 fi
 
 cat > /etc/systemd/system/lm-cs.service <<SYSD
