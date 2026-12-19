@@ -14,6 +14,9 @@
 # top-level $version banner so those callers run it unchanged.                   #
 # ============================================================================ #
 $version = '0.01'
+# Hard-coded path is acceptable here: C:\Scripts is the canonical install location
+# for all Windows sim clients (fleet rule 3.11: Linux is source of truth; Windows
+# mirrors it). See issue #325.
 $scriptRoot = 'C:\Scripts'
 $logPath = Join-Path $scriptRoot 'sim.log'
 $debugPath = Join-Path $scriptRoot 'debug-update.log'
