@@ -83,6 +83,7 @@ The Linux terminal dashboard shows the selected simulation adapter and its hardw
 - **Simulation Build Assistant Integration:** Full parity with the Lab Manager AI Build Assistant, enabling natural language scenario generation, dynamic quota enforcement, and intelligent failure remediation.
 - **Tenant Quota Engine:** Enforces tenant-level client quotas (`sim_quota_engine.py`) across physical hypervisor pools, ensuring balanced hardware resource allocation.
 - **Multi-Cloud AP Telemetry:** Actively polls and correlates telemetry from Aruba Central (Classic and New Central OAuth APIs) and Juniper Mist clouds to validate simulated client connectivity against physical AP infrastructure.
+- **Workspace OAuth:** Compact hexadecimal and hyphenated workspace IDs are accepted; GreenLake token requests use compact IDs. Explicit token URL overrides still take priority.
 
 ---
 
