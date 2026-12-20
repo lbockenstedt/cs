@@ -15,6 +15,7 @@ import json
 import logging
 import socket
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -173,7 +174,7 @@ class ArubaClient:
         """
         workspace_id = str(self.config.get("workspace_id") or "").strip()
         if workspace_id:
-            return _GLP_TOKEN_URL_TEMPLATE.format(workspace_id=workspace_id)
+            return _GLP_TOKEN_URL_TEMPLATE.format(workspace_id=uuid.UUID(workspace_id).hex)
         return _NEW_CENTRAL_TOKEN_URL
 
     async def _ensure_token(self, client: httpx.AsyncClient) -> str:
