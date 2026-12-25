@@ -6,6 +6,9 @@
 . 'C:\Scripts\connect_psk.ps1'
 
 $version = '0.01'
+# Hard-coded path is acceptable here: C:\Scripts is the canonical install location
+# for all Windows sim clients (fleet rule 3.11: Linux is source of truth; Windows
+# mirrors it). See issue #325.
 $scriptRoot = 'C:\Scripts'
 $logPath = 'C:\Scripts\sim.log'
 $debugPath = 'C:\Scripts\debug-simulation.log'

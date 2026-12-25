@@ -4,6 +4,9 @@
 $version = '0.01'
 $logPath = 'C:\Scripts\sim.log'
 $refreshRate = 5
+# Hard-coded path is acceptable here: C:\Scripts is the canonical install location
+# for all Windows sim clients (fleet rule 3.11: Linux is source of truth; Windows
+# mirrors it). See issue #325.
 $scriptRoot = 'C:\Scripts'
 # The dashboard starts once at logon and runs forever, so it kept showing its
 # launch-time code after an update replaced it. Watch this file and the files it
